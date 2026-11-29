@@ -74,3 +74,38 @@ def ultimo_raccolto(fonte: str) -> datetime | None:
     if not r.ok or not r.json():
         return None
     return datetime.fromisoformat(r.json()[0]["raccolto_il"])
+
+
+def da_filtrare(limite: int = 200) -> list[dict]:
+    """Articoli ancora da passare al filtro politico, dal più vecchio."""
+    r = requests.get(
+        TABELLA,
+        params={
+            "select": "id,fonte,titolo,testo",
+            "stato": "eq.da_filtrare",
+            "order": "raccolto_il.asc",
+            "limit": str(limite),
+        },
+        headers=HEADERS,
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+def segna_filtrato(id_articolo: int, stato: str, motivo: str) -> None:
+    from datetime import timezone
+    r = requests.patch(
+        TABELLA,
+        params={"id": f"eq.{id_articolo}"},
+        headers={**HEADERS, "Prefer": "return=minimal"},
+        json={
+            "stato": stato,
+            "motivo_filtro": (motivo or "")[:500],
+            "filtrato_il": datetime.now(timezone.utc).isoformat(),
+        },
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
