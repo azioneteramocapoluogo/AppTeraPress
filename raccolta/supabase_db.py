@@ -109,3 +109,52 @@ def segna_filtrato(id_articolo: int, stato: str, motivo: str) -> None:
     )
     if not r.ok:
         raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
+
+
+# ---------- funzioni generiche (tappa 2b in poi) ----------
+
+def _url(tabella: str) -> str:
+    return f"{URL}/rest/v1/{tabella}"
+
+
+def leggi(tabella: str, parametri: dict) -> list[dict]:
+    r = requests.get(_url(tabella), params=parametri, headers=HEADERS, timeout=30)
+    if not r.ok:
+        raise RuntimeError(f"Supabase {tabella} {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+def crea(tabella: str, righe: list[dict] | dict) -> list[dict]:
+    """Inserisce e restituisce le righe create (con il loro id)."""
+    r = requests.post(
+        _url(tabella),
+        headers={**HEADERS, "Prefer": "return=representation"},
+        json=righe,
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Supabase {tabella} {r.status_code}: {r.text[:300]}")
+    return r.json()
+
+
+def aggiorna(tabella: str, filtri: dict, dati: dict) -> None:
+    r = requests.patch(
+        _url(tabella),
+        params=filtri,
+        headers={**HEADERS, "Prefer": "return=minimal"},
+        json=dati,
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Supabase {tabella} {r.status_code}: {r.text[:300]}")
+
+
+def elimina(tabella: str, filtri: dict) -> None:
+    r = requests.delete(
+        _url(tabella),
+        params=filtri,
+        headers={**HEADERS, "Prefer": "return=minimal"},
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Supabase {tabella} {r.status_code}: {r.text[:300]}")
