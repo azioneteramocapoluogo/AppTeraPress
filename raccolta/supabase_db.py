@@ -4,9 +4,14 @@ che non supporta le nuove chiavi sb_secret_)."""
 import os
 from datetime import datetime
 
+from urllib.parse import urlparse
+
 import requests
 
-URL = os.environ["SUPABASE_URL"].rstrip("/")
+# Teniamo solo "https://xxxx.supabase.co": se nel secret c'è anche
+# "/rest/v1" o altro, lo togliamo (altrimenti Supabase risponde PGRST125).
+_u = urlparse(os.environ["SUPABASE_URL"].strip())
+URL = f"{_u.scheme}://{_u.netloc}"
 KEY = os.environ["SUPABASE_KEY"]
 
 HEADERS = {"apikey": KEY, "Content-Type": "application/json"}
