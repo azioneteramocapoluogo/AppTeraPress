@@ -15,9 +15,12 @@ from urllib.parse import urljoin
 import feedparser
 import requests
 import trafilatura
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, XMLParsedAsHTMLWarning
+import warnings
 
 import supabase_db as db
+
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 from fonti import FONTI
 
 SESSIONE = requests.Session()
@@ -27,6 +30,7 @@ SESSIONE.headers["User-Agent"] = (
 TIMEOUT = 20
 MAX_TESTO = 20000          # caratteri di testo conservati per articolo
 MAX_DUEPUNTI = 15          # articoli de I Due Punti aperti per ogni giro
+MAX_IMMAGINI = 30          # pagine aperte per giro per cercare l'immagine mancante
 
 RE_DUEPUNTI = re.compile(
     r"^(?:https?://(?:www\.)?iduepunti\.it)?/(\d{2})-(\d{2})-(\d{4})/[^/?#]+/?$"
@@ -56,10 +60,39 @@ def prima_immagine(frammento_html: str) -> str | None:
     return img["src"] if img else None
 
 
+RE_CODE_FEED = [
+    # "L'articolo ... proviene da Piazza Martiri News ." (firma automatica di WordPress)
+    re.compile(r"\s*L[’']articolo .{0,400}? proviene da .{0,80}?\s*\.?\s*$", re.S),
+    re.compile(r"\s*The post .{0,400}? appeared first on .{0,80}?\.?\s*$", re.S),
+    re.compile(r"\s*\(Immagine di repertorio\)\s*", re.I),
+]
+
+
+def togli_code_feed(testo: str) -> str:
+    for r in RE_CODE_FEED:
+        testo = r.sub(" ", testo)
+    return testo.strip()
+
+
+def immagine_da_pagina(url: str) -> str | None:
+    """Per i feed senza immagini: legge og:image dalla pagina dell'articolo."""
+    try:
+        r = SESSIONE.get(url, timeout=TIMEOUT)
+        r.raise_for_status()
+    except requests.RequestException:
+        return None
+    p = BeautifulSoup(r.text, "html.parser")
+    for attr, nome in (("property", "og:image"), ("name", "twitter:image")):
+        tag = p.find("meta", attrs={attr: nome})
+        if tag and tag.get("content"):
+            return urljoin(url, tag["content"])
+    return None
+
+
 def articolo(url, fonte, titolo, testo, immagine=None, categorie=None,
              autore=None, pubblicato=None) -> dict:
     """Tutte le righe devono avere le stesse chiavi (lo richiede Supabase)."""
-    testo = (testo or "")[:MAX_TESTO]
+    testo = togli_code_feed(testo or "")[:MAX_TESTO]
     return {
         "url": url.strip(),
         "fonte": fonte,
@@ -223,6 +256,19 @@ def main() -> int:
         except Exception as ex:
             fonti_fallite.append(fonte["nome"])
             print(f"::warning::{fonte['nome']} non raggiungibile: {ex}")
+
+    # immagini mancanti (es. Piazza Martiri News): solo per gli articoli nuovi
+    senza_img = [a for a in tutti.values() if not a["immagine_url"]]
+    if senza_img:
+        gia = db.url_esistenti([a["url"] for a in senza_img])
+        da_cercare = [a for a in senza_img if a["url"] not in gia][:MAX_IMMAGINI]
+        trovate = 0
+        for a in da_cercare:
+            time.sleep(0.5)
+            a["immagine_url"] = immagine_da_pagina(a["url"])
+            trovate += bool(a["immagine_url"])
+        if da_cercare:
+            print(f"  Immagini cercate nelle pagine: {len(da_cercare)} · trovate: {trovate}")
 
     nuovi = db.inserisci(list(tutti.values()))
     print(f"Articoli letti: {len(tutti)} · nuovi salvati: {nuovi}")
