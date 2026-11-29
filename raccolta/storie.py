@@ -1,0 +1,279 @@
+"""TeraPress 2.0 · Tappa 2b · Storie.
+
+1. RAGGRUPPA (qwen): ogni articolo politico nuovo va in una storia aperta
+   (stesso fatto o sviluppo) oppure apre una storia nuova.
+2. SCRIVE (gpt-oss): titolo, etichetta, sintesi, rilevanza e, se ci sono
+   sviluppi, un nuovo fotogramma (una nuova schermata nel cerchio).
+3. VERIFICA (qwen): controlla nomi, cifre, date e attribuzioni.
+   Se il controllo fallisce, esce solo il titolo originale con i link.
+4. PULIZIA: i fotogrammi più vecchi di 24 ore vengono cancellati.
+"""
+
+import json
+import sys
+from datetime import datetime, timedelta, timezone
+
+import supabase_db as db
+from groq_ai import ErroreGroq, chiedi_con_riserva
+from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
+from prompt_storie import SISTEMA_RAGGRUPPA, SISTEMA_SINTESI, SISTEMA_VERIFICA
+
+GRUPPO_RAGGRUPPA = 6        # articoli nuovi per chiamata
+GIORNI_STORIE_APERTE = 3    # una storia può ricevere sviluppi per 3 giorni
+MAX_STORIE_PER_GIRO = 12    # storie (ri)scritte per giro; le altre al giro dopo
+CARATTERI = 700
+DECISIONI = {"stesso_fatto", "sviluppo", "nuova"}
+
+
+def adesso() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def iso(d: datetime) -> str:
+    return d.isoformat()
+
+
+# ---------- 1. raggruppamento ----------
+
+def raggruppa() -> int:
+    nuovi = db.leggi("articoli", {
+        "select": "id,fonte,titolo,testo",
+        "stato": "eq.politica_teramo",
+        "storia_id": "is.null",
+        "order": "pubblicato_il.asc.nullslast",
+        "limit": "36",
+    })
+    if not nuovi:
+        return 0
+    aperte = db.leggi("storie", {
+        "select": "id,titolo,sintesi",
+        "aggiornata_il": f"gte.{iso(adesso() - timedelta(days=GIORNI_STORIE_APERTE))}",
+        "order": "aggiornata_il.desc",
+        "limit": "40",
+    })
+    print(f"Articoli politici da raggruppare: {len(nuovi)} · storie aperte: {len(aperte)}")
+
+    assegnati = 0
+    for i in range(0, len(nuovi), GRUPPO_RAGGRUPPA):
+        gruppo = nuovi[i:i + GRUPPO_RAGGRUPPA]
+        richiesta = {
+            "storie_aperte": [
+                {"id": s["id"], "titolo": s["titolo"], "sintesi": (s.get("sintesi") or "")[:250]}
+                for s in aperte
+            ],
+            "articoli_nuovi": [
+                {"id": a["id"], "fonte": a["fonte"], "titolo": a["titolo"],
+                 "testo": (a.get("testo") or "")[:CARATTERI]}
+                for a in gruppo
+            ],
+        }
+        try:
+            risposta, _ = chiedi_con_riserva(
+                SISTEMA_RAGGRUPPA, json.dumps(richiesta, ensure_ascii=False),
+                principale=MODELLO_CONTROLLO, riserva=MODELLO_PRINCIPALE,
+            )
+        except Exception as ex:
+            print(f"::warning::Raggruppamento non disponibile, riprovo al prossimo giro: {ex}")
+            continue
+
+        id_aperte = {s["id"] for s in aperte}
+        chiavi_nuove: dict[str, int] = {}
+        per_articolo = {}
+        for r in risposta.get("assegnazioni", []):
+            try:
+                per_articolo[int(r.get("articolo"))] = r
+            except (TypeError, ValueError):
+                pass
+
+        for a in gruppo:
+            r = per_articolo.get(a["id"])
+            if not r or r.get("decisione") not in DECISIONI:
+                continue  # riprova al prossimo giro
+            decisione = r["decisione"]
+            storia_id = None
+            if decisione in ("stesso_fatto", "sviluppo"):
+                try:
+                    storia_id = int(r.get("storia"))
+                except (TypeError, ValueError):
+                    storia_id = None
+                if storia_id not in id_aperte:
+                    decisione = "nuova"   # storia inesistente: la trattiamo come nuova
+            if decisione == "nuova":
+                chiave = str(r.get("chiave") or f"solo-{a['id']}")
+                if chiave in chiavi_nuove:
+                    storia_id, ruolo = chiavi_nuove[chiave], "sviluppo"
+                else:
+                    creata = db.crea("storie", {"titolo": a["titolo"][:300]})[0]
+                    storia_id, ruolo = creata["id"], "apertura"
+                    chiavi_nuove[chiave] = storia_id
+                    aperte.append({"id": storia_id, "titolo": a["titolo"], "sintesi": ""})
+                    id_aperte.add(storia_id)
+            else:
+                ruolo = decisione
+            db.aggiorna("articoli", {"id": f"eq.{a['id']}"},
+                        {"storia_id": storia_id, "ruolo_storia": ruolo})
+            db.aggiorna("storie", {"id": f"eq.{storia_id}"},
+                        {"da_aggiornare": True, "aggiornata_il": iso(adesso())})
+            assegnati += 1
+            print(f"  [{ruolo:12}] storia {storia_id}: {a['titolo'][:85]}")
+    return assegnati
+
+
+# ---------- 2-3. scrittura e verifica ----------
+
+def verifica(fonti: list[dict], testo: dict) -> tuple[bool, list]:
+    richiesta = {"articoli_fonte": fonti, "testo_da_controllare": testo}
+    try:
+        r, _ = chiedi_con_riserva(
+            SISTEMA_VERIFICA, json.dumps(richiesta, ensure_ascii=False),
+            principale=MODELLO_CONTROLLO, riserva=MODELLO_PRINCIPALE, max_tokens=1500,
+        )
+    except Exception as ex:
+        print(f"    verifica non disponibile ({ex}): segno da verificare")
+        return False, ["verifica non eseguita"]
+    ok = r.get("ok")
+    ok = ok is True or str(ok).lower() == "true"
+    return ok, r.get("problemi") or []
+
+
+def scrivi_storia(storia: dict) -> None:
+    sid = storia["id"]
+    articoli = db.leggi("articoli", {
+        "select": "id,fonte,titolo,testo,url,immagine_url,pubblicato_il,ruolo_storia,in_fotogramma",
+        "storia_id": f"eq.{sid}",
+        "order": "pubblicato_il.asc.nullslast",
+    })
+    if not articoli:
+        db.aggiorna("storie", {"id": f"eq.{sid}"}, {"da_aggiornare": False})
+        return
+
+    in_attesa = [a for a in articoli if not a["in_fotogramma"]]
+    sviluppi = [a for a in in_attesa if a["ruolo_storia"] in ("apertura", "sviluppo")]
+    da_mandare = articoli[-8:]   # gli 8 più recenti bastano per il contesto
+    for a in sviluppi:
+        if a not in da_mandare:
+            da_mandare.append(a)
+    ids_nuovi = {a["id"] for a in sviluppi}
+    fonti_ai = [
+        {"id": a["id"], "fonte": a["fonte"], "titolo": a["titolo"],
+         "testo": (a.get("testo") or "")[:CARATTERI], "nuovo": a["id"] in ids_nuovi}
+        for a in da_mandare
+    ]
+
+    try:
+        testo, modello = chiedi_con_riserva(
+            SISTEMA_SINTESI, json.dumps({"articoli": fonti_ai}, ensure_ascii=False),
+            principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO,
+        )
+    except Exception as ex:
+        print(f"::warning::Sintesi storia {sid} non disponibile, riprovo al prossimo giro: {ex}")
+        return
+
+    fotogramma = testo.get("fotogramma") if sviluppi else None
+    da_controllare = {k: testo.get(k) for k in ("titolo", "sintesi")}
+    if fotogramma:
+        da_controllare["fotogramma"] = fotogramma
+    ok, problemi = verifica(fonti_ai, da_controllare)
+
+    ultimo = articoli[-1]
+    con_immagine = [a for a in reversed(sviluppi or articoli) if a.get("immagine_url")] \
+        or [a for a in reversed(articoli) if a.get("immagine_url")]
+    immagine = con_immagine[0]["immagine_url"] if con_immagine else None
+    fonti = sorted({a["fonte"] for a in articoli})
+    link = [{"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]} for a in articoli]
+
+    try:
+        rilevanza = max(1, min(10, int(testo.get("rilevanza", 5))))
+    except (TypeError, ValueError):
+        rilevanza = 5
+
+    if ok:
+        dati_storia = {
+            "titolo": (testo.get("titolo") or ultimo["titolo"])[:300],
+            "etichetta": (testo.get("etichetta") or "")[:40] or None,
+            "sintesi": testo.get("sintesi"),
+            "da_verificare": False,
+        }
+    else:
+        print(f"    ⚠ verifica fallita per storia {sid}: {problemi}")
+        dati_storia = {"titolo": ultimo["titolo"][:300], "sintesi": None, "da_verificare": True}
+
+    db.aggiorna("storie", {"id": f"eq.{sid}"}, {
+        **dati_storia,
+        "rilevanza": rilevanza,
+        "immagine_url": immagine,
+        "fonti": fonti,
+        "link": link,
+        "n_articoli": len(articoli),
+        "da_aggiornare": False,
+        "aggiornata_il": iso(adesso()),
+    })
+
+    if sviluppi:
+        if ok and fotogramma and fotogramma.get("titolo"):
+            f_titolo, f_testo, f_verif = fotogramma["titolo"], fotogramma.get("testo"), False
+        else:
+            f_titolo, f_testo, f_verif = sviluppi[-1]["titolo"], None, True
+        db.crea("fotogrammi", {
+            "storia_id": sid,
+            "titolo": f_titolo[:300],
+            "testo": f_testo,
+            "immagine_url": immagine,
+            "fonti": sorted({a["fonte"] for a in in_attesa}),
+            "link": [{"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]} for a in in_attesa],
+            "da_verificare": f_verif,
+        })
+        print(f"  ✚ storia {sid} [{rilevanza}/10] nuovo fotogramma: {f_titolo[:80]}"
+              + ("  (da verificare)" if f_verif else ""))
+    elif in_attesa:
+        # solo "stesso fatto": aggiungo le testate all'ultimo fotogramma, senza riaccendere il pallino
+        ultimi = db.leggi("fotogrammi", {
+            "select": "id,fonti,link", "storia_id": f"eq.{sid}",
+            "order": "creato_il.desc", "limit": "1",
+        })
+        if ultimi:
+            f = ultimi[0]
+            nuove_fonti = sorted(set(f["fonti"]) | {a["fonte"] for a in in_attesa})
+            nuovi_link = f["link"] + [{"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]}
+                                      for a in in_attesa]
+            db.aggiorna("fotogrammi", {"id": f"eq.{f['id']}"},
+                        {"fonti": nuove_fonti, "link": nuovi_link})
+        print(f"  ↺ storia {sid} [{rilevanza}/10] aggiunte testate: {', '.join(a['fonte'] for a in in_attesa)}")
+
+    for a in in_attesa:
+        db.aggiorna("articoli", {"id": f"eq.{a['id']}"}, {"in_fotogramma": True})
+
+
+def scrivi() -> int:
+    storie = db.leggi("storie", {
+        "select": "id",
+        "da_aggiornare": "is.true",
+        "order": "aggiornata_il.asc",
+        "limit": str(MAX_STORIE_PER_GIRO),
+    })
+    print(f"Storie da scrivere o aggiornare: {len(storie)}")
+    for s in storie:
+        scrivi_storia(s)
+    return len(storie)
+
+
+# ---------- 4. pulizia ----------
+
+def pulizia() -> None:
+    limite = iso(adesso() - timedelta(hours=24))
+    db.elimina("fotogrammi", {"creato_il": f"lt.{limite}"})
+
+
+def main() -> int:
+    raggruppa()
+    scrivi()
+    pulizia()
+    attive = db.leggi("storie_attive", {"select": "id,titolo,rilevanza"})
+    print(f"Storie visibili nell'app adesso: {len(attive)}")
+    for s in attive:
+        print(f"  ◉ [{s['rilevanza']}/10] {s['titolo']}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
