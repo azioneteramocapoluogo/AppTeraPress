@@ -1,1 +1,71 @@
+"""Accesso a Supabase tramite API REST diretta (niente libreria supabase-py,
+che non supporta le nuove chiavi sb_secret_)."""
 
+import os
+from datetime import datetime
+
+import requests
+
+URL = os.environ["SUPABASE_URL"].rstrip("/")
+KEY = os.environ["SUPABASE_KEY"]
+
+HEADERS = {"apikey": KEY, "Content-Type": "application/json"}
+# Le vecchie chiavi (JWT) vogliono anche l'header Authorization;
+# le nuove sb_secret_ / sb_publishable_ no.
+if not KEY.startswith("sb_"):
+    HEADERS["Authorization"] = f"Bearer {KEY}"
+
+TABELLA = f"{URL}/rest/v1/articoli"
+
+
+def inserisci(righe: list[dict]) -> int:
+    """Inserisce gli articoli ignorando quelli già presenti (stesso url).
+    Restituisce quanti sono davvero nuovi."""
+    nuovi = 0
+    for i in range(0, len(righe), 50):
+        blocco = righe[i:i + 50]
+        r = requests.post(
+            TABELLA,
+            params={"on_conflict": "url", "select": "url"},
+            headers={**HEADERS, "Prefer": "resolution=ignore-duplicates,return=representation"},
+            json=blocco,
+            timeout=30,
+        )
+        if not r.ok:
+            raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
+        nuovi += len(r.json())
+    return nuovi
+
+
+def url_esistenti(urls: list[str]) -> set[str]:
+    """Quali di questi url sono già nel database."""
+    if not urls:
+        return set()
+    lista = ",".join('"' + u.replace('"', "") + '"' for u in urls)
+    r = requests.get(
+        TABELLA,
+        params={"select": "url", "url": f"in.({lista})"},
+        headers=HEADERS,
+        timeout=30,
+    )
+    if not r.ok:
+        raise RuntimeError(f"Supabase {r.status_code}: {r.text[:300]}")
+    return {riga["url"] for riga in r.json()}
+
+
+def ultimo_raccolto(fonte: str) -> datetime | None:
+    """Quando è stato raccolto l'ultimo articolo nuovo di questa fonte."""
+    r = requests.get(
+        TABELLA,
+        params={
+            "select": "raccolto_il",
+            "fonte": f"eq.{fonte}",
+            "order": "raccolto_il.desc",
+            "limit": "1",
+        },
+        headers=HEADERS,
+        timeout=30,
+    )
+    if not r.ok or not r.json():
+        return None
+    return datetime.fromisoformat(r.json()[0]["raccolto_il"])
