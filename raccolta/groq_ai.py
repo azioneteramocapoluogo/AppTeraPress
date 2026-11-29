@@ -1,98 +1,123 @@
-"""Chiamate a Groq con: risposta JSON, attesa sui limiti (429),
-modello di riserva se il principale non risponde."""
+"""Contesto locale per l'AI e per le regole del filtro.
+Puoi modificare liberamente questi elenchi da GitHub (matita)."""
 
-import json
-import os
 import re
-import time
 
-import requests
+# Frazioni e località del Comune di Teramo (una notizia lì È Teramo città)
+FRAZIONI_TERAMO = [
+    "San Nicolò a Tordino", "Cavuccio", "Frondarola", "Scapriano",
+    "Valle San Giovanni", "Piano della Lenta", "Putignano", "Colleminuccio",
+    "Colle Santa Maria", "Varano", "Monticelli", "Ponzano", "Nepezzano",
+    "Caprafico", "Colle Caruno", "Rapino", "Rocciano", "Sant'Atto",
+    "Castagneto", "Colleatterrato", "Colleparco", "Villa Mosca", "Villa Cona",
+    "Viola", "Cannelli", "Piano d'Accio", "Villa Pavone", "Piano Solare",
+    "Gammarana", "Villa Vomano", "Miano", "Forcella", "Poggio Cono",
+    "Villa Ripa", "Spiano",
+]
 
-from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE, PAUSA_TRA_CHIAMATE
+# Sindaco e consiglieri comunali (fonte: comune.teramo.it, pagina "Consiglio comunale").
+# Nessuna appartenenza politica di proposito: l'AI non deve dedurne.
+SINDACO = "Gianguido D'Alberto"
+PRESIDENTE_CONSIGLIO = "Alberto Melarangelo"
+CONSIGLIO_COMUNALE = [
+    "Gianguido D'Alberto", "Flavio Bartolini", "Emiliano Carginari",
+    "Antonio Di Ovidio", "Ianfranco Lancione", "Luca Pilotti",
+    "Gianni Calandrini", "Andrea Core", "Fiorenzo Falasca", "Sara Falini",
+    "Debora Fantozzi", "Luca Malavolta", "Simone Mistichelli",
+    "Valentina Papa", "Michele Raiola", "Massimo Varani", "Luca Corona",
+    "Mario Cozzi", "Franco Fracassa", "Pasquale Tiberii", "Laura Angeloni",
+    "Carlo Antonetti", "Niki Bartolini", "Alessandro Di Berardino",
+    "Maria Cristina Marroni", "Caterina Provvisiero", "Berardo Rabbuffo",
+    "Alessio D'Egidio", "Alberto Melarangelo", "Lorenza Contrisciani",
+    "Martina Maranella", "Valeria Di Giandomenico", "Giorgia Carnessale",
+]
 
-URL_GROQ = "https://api.groq.com/openai/v1/chat/completions"
-CHIAVE = os.environ["GROQ_API_KEY"]
+# Comuni vicini: una notizia che riguarda solo loro NON è Teramo città
+COMUNI_VICINI = [
+    "Atri", "Giulianova", "Roseto degli Abruzzi", "Mosciano Sant'Angelo",
+    "Campli", "Bellante", "Castellalto", "Canzano", "Montorio al Vomano",
+    "Torricella Sicura", "Basciano", "Cermignano", "Penna Sant'Andrea",
+    "Cortino", "Civitella del Tronto", "Notaresco", "Morro d'Oro", "Pineto",
+    "Silvi", "Tortoreto", "Alba Adriatica", "Martinsicuro", "Nereto",
+    "Sant'Omero", "Sant'Egidio alla Vibrata", "Castel Castagna",
+    "Cellino Attanasio", "Isola del Gran Sasso", "Castelli", "Crognaleto",
+    "Valle Castellana", "Rocca Santa Maria", "L'Aquila", "Pescara",
+]
 
-_ultima_chiamata: dict[str, float] = {}
+# Regola 1: almeno uno di questi termini (senza, l'articolo non va all'AI)
+_TERMINI_POLITICI = [
+    r"consiglio comunale", r"consiglier[ei]", r"\bsindac[oa]\b", r"vicesindac[oa]",
+    r"\bgiunta\b", r"assessor[ei]", r"assessora", r"maggioranza", r"opposizion[ei]",
+    r"\bdelibera", r"mozion[ei]", r"interrogazion[ei]", r"ordine del giorno",
+    r"bilancio comunale", r"bilancio di previsione", r"rendiconto",
+    r"variazione di bilancio", r"capogruppo", r"commissione consiliare",
+    r"dimission[ei]", r"sfiducia", r"rimpasto", r"elezioni comunali",
+    r"\bpartit[oi]\b", r"coalizione", r"centrodestra", r"centrosinistra",
+    r"lista civica", r"fratelli d.italia", r"\bfdi\b", r"\bpd\b",
+    r"partito democratico", r"forza italia", r"\blega\b(?! pro)",
+    r"movimento 5 stelle", r"\bm5s\b", r"italia viva", r"\bavs\b",
+    r"noi moderati", r"\bazione\b", r"palazzo di citt[àa]", r"d.alberto",
+    r"\bnomin[ae]\b", r"\bdup\b", r"regolamento comunale", r"question time",
+]
+RE_POLITICA = re.compile("|".join(_TERMINI_POLITICI), re.I)
 
-
-class ErroreGroq(Exception):
-    pass
-
-
-def _estrai_json(testo: str) -> dict:
-    testo = (testo or "").strip()
-    try:
-        return json.loads(testo)
-    except json.JSONDecodeError:
-        pass
-    inizio, fine = testo.find("{"), testo.rfind("}")
-    if inizio != -1 and fine > inizio:
-        return json.loads(testo[inizio:fine + 1])
-    raise ErroreGroq(f"risposta non in JSON: {testo[:200]}")
-
-
-def _attendi_turno(modello: str) -> None:
-    trascorso = time.time() - _ultima_chiamata.get(modello, 0)
-    if trascorso < PAUSA_TRA_CHIAMATE:
-        time.sleep(PAUSA_TRA_CHIAMATE - trascorso)
-
-
-def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 3000) -> dict:
-    payload = {
-        "model": modello,
-        "messages": [
-            {"role": "system", "content": sistema},
-            {"role": "user", "content": utente},
-        ],
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
-        "response_format": {"type": "json_object"},
-        "reasoning_effort": "low",
-    }
-    for _ in range(5):
-        _attendi_turno(modello)
-        r = requests.post(
-            URL_GROQ,
-            headers={"Authorization": f"Bearer {CHIAVE}"},
-            json=payload,
-            timeout=90,
-        )
-        _ultima_chiamata[modello] = time.time()
-
-        if r.status_code == 429:
-            attesa = float(r.headers.get("retry-after", 30))
-            print(f"    limite Groq raggiunto su {modello}, attendo {attesa:.0f}s")
-            if attesa > 120:
-                raise ErroreGroq(f"quota esaurita su {modello} (attesa {attesa:.0f}s)")
-            time.sleep(attesa + 1)
-            continue
-        if r.status_code == 400:
-            # se un parametro non è supportato da questo modello, lo togliamo e riproviamo
-            tolto = False
-            for parametro in ("reasoning_effort", "response_format"):
-                if parametro in payload and parametro in r.text:
-                    payload.pop(parametro)
-                    tolto = True
-            if tolto:
-                continue
-        if r.status_code >= 500:
-            time.sleep(10)
-            continue
-        if not r.ok:
-            raise ErroreGroq(f"{modello} {r.status_code}: {r.text[:300]}")
-
-        contenuto = r.json()["choices"][0]["message"].get("content") or ""
-        return _estrai_json(contenuto)
-    raise ErroreGroq(f"{modello}: troppi tentativi falliti")
+# Regola 2: deve esserci un riferimento a Teramo città
+def _nome_flessibile(nome: str) -> str:
+    """Accetta apostrofi diversi (' o ’) e spazi multipli."""
+    return re.escape(nome).replace("'", "[’']").replace(r"\ ", r"\s+")
 
 
-def chiedi_con_riserva(sistema: str, utente: str, principale: str = MODELLO_PRINCIPALE,
-                       riserva: str = MODELLO_CONTROLLO, **kw) -> tuple[dict, str]:
-    """Prova il modello principale; se non risponde usa quello di riserva.
-    Restituisce (risposta, modello usato)."""
-    try:
-        return chiedi_json(principale, sistema, utente, **kw), principale
-    except (ErroreGroq, requests.RequestException, ValueError) as ex:
-        print(f"    {principale} non disponibile ({ex}); passo a {riserva}")
-        return chiedi_json(riserva, sistema, utente, **kw), riserva
+def _cognome(nome: str) -> str:
+    parti = nome.split()
+    # cognomi composti: "Di Ovidio", "Di Berardino", "Di Giandomenico", "D'Egidio"
+    if len(parti) >= 3 and parti[-2].lower() in ("di", "de", "del", "della"):
+        return " ".join(parti[-2:])
+    return parti[-1]
+
+
+_TERMINI_TERAMO = (
+    [r"\bteram[oa]\b", r"palazzo di citt[àa]", r"d.alberto"]
+    + [re.escape(f) for f in FRAZIONI_TERAMO]
+    # nome e cognome dei consiglieri, in entrambi gli ordini
+    + [_nome_flessibile(n) for n in CONSIGLIO_COMUNALE]
+    + [_nome_flessibile(f"{_cognome(n)} {n.replace(_cognome(n), '').strip()}") for n in CONSIGLIO_COMUNALE]
+    # "consigliera Papa", "assessore Core", "capogruppo Corona"...
+    + [rf"(consiglier[ea]|assessor[ea]|capogruppo|presidente)\s+(comunale\s+)?{_nome_flessibile(_cognome(n))}\b"
+       for n in CONSIGLIO_COMUNALE]
+)
+RE_TERAMO = re.compile("|".join(_TERMINI_TERAMO), re.I)
+
+
+SISTEMA_FILTRO = f"""Sei il filtro di una rassegna stampa sulla POLITICA DEL COMUNE DI TERAMO (la città capoluogo, Abruzzo).
+Per ogni articolo decidi se va nella rassegna.
+
+INCLUDI ("politica_teramo") solo se l'articolo riguarda l'attività politica e amministrativa del Comune di Teramo:
+- sindaco, giunta, assessori, consiglio comunale, consiglieri, gruppi consiliari, commissioni;
+- partiti, liste e movimenti quando parlano di questioni del Comune di Teramo;
+- delibere, bilancio, nomine, regolamenti, opere e servizi decisi o contestati a livello comunale;
+- crisi, dimissioni, polemiche, repliche, conferenze stampa politiche sulla città;
+- comunicati ufficiali del Comune di Teramo con contenuto politico o amministrativo.
+Una notizia nelle frazioni del Comune di Teramo conta come Teramo città: {", ".join(FRAZIONI_TERAMO)}.
+Il sindaco di Teramo è {SINDACO}; il presidente del consiglio comunale è {PRESIDENTE_CONSIGLIO}.
+Componenti del consiglio comunale di Teramo: {", ".join(CONSIGLIO_COMUNALE)}.
+Se un articolo parla di uno di loro nel suo ruolo comunale, riguarda Teramo città.
+Questo elenco non dice a quale partito appartengono: non dedurlo mai.
+
+ESCLUDI ("scartato"):
+- cronaca nera, incidenti, sport, cultura, eventi, meteo, guasti, salvo che ci sia una presa di posizione politica sul Comune di Teramo;
+- politica di altri comuni, anche vicini: {", ".join(COMUNI_VICINI)};
+- Provincia, Regione, Parlamento e politica nazionale, salvo che riguardino direttamente una decisione o una polemica del Comune di Teramo;
+- articoli dove "Teramo" indica solo la provincia, il tribunale, la ASL o l'università senza un ruolo del Comune.
+
+ESEMPI
+- "Scuole di Fontanelle, il sindaco replica alle polemiche": Fontanelle è una frazione di Atri e il sindaco è quello di Atri → scartato.
+- "Corona di FdI attacca D'Alberto sulle dimissioni ritirate" → politica_teramo.
+- "Eccellenza, vincono Avezzano e Mosciano" → scartato.
+
+REGOLE
+- Decidi solo da quello che c'è scritto. Nel dubbio vero, includi e scrivilo nel motivo.
+- Non attribuire mai appartenenze politiche che l'articolo non scrive.
+- "motivo": una frase breve in italiano che cita l'elemento decisivo.
+
+Rispondi solo con JSON in questo formato:
+{{"risultati": [{{"id": 123, "decisione": "politica_teramo", "motivo": "..."}}]}}"""
