@@ -24,6 +24,13 @@ REGOLE
   a meno che l'articolo parli soprattutto di una vicenda già aperta.
 - Le storie che apri tu con una chiave (N1, N2...) valgono anche per gli altri articoli dello stesso elenco:
   ma unisci a una chiave solo articoli sullo stesso oggetto concreto.
+- Editoriali, commenti e analisi su una vicenda fanno parte della storia di quella vicenda ("sviluppo"),
+  anche se hanno titoli ironici o metaforici (es. "D'Alberto trionfa", "bucato il pallone", "con il cerino in mano"
+  sono commenti sulla crisi del sindaco, non vicende nuove).
+- Durante una crisi della maggioranza o della giunta, le voci su rimpasti, ingressi o uscite dalla giunta
+  e le smentite fanno parte della storia della crisi.
+- Prima di aprire una storia nuova, controlla che la vicenda non sia già tra le storie aperte
+  o tra quelle che hai appena aperto in questo stesso elenco.
 - La reazione di un partito o di un consigliere a un fatto è uno "sviluppo" della storia di quel fatto.
 - Nel dubbio tra "stesso_fatto" e "sviluppo", scegli "sviluppo" se l'articolo aggiunge una voce o un'informazione nuova.
 
@@ -55,6 +62,10 @@ REGOLE
 - Tono neutro: niente aggettivi di giudizio, niente punti esclamativi, niente opinioni tue.
 - Nomi, ruoli, cifre e date esattamente come negli articoli.
 - Se le testate riportano versioni diverse di un fatto, dillo.
+- Il titolo descrive il fatto in modo letterale. Non riprendere metafore, ironie o titoli a effetto degli articoli
+  ("trionfa", "bucato il pallone", "teatro dell'assurdo"): se li citi, mettili tra virgolette e attribuiscili.
+- Editoriali e commenti vanno attribuiti alla testata o all'autore ("secondo I Due Punti...").
+  Un'opinione di un giornale non è un fatto.
 
 {_PERSONE}
 
@@ -72,7 +83,10 @@ o ne derivi direttamente. Segnala:
 - attribuzioni sbagliate (chi ha detto o fatto cosa);
 - appartenenze politiche non scritte negli articoli;
 - giudizi o aggettivi non neutri.
-Non segnalare scelte di stile o di brevità.
+- un TITOLO che afferma qualcosa che gli articoli non dicono (controllalo con particolare attenzione:
+  per esempio "vince le elezioni" quando gli articoli parlano d'altro, o una metafora presa alla lettera);
+- opinioni di un giornale presentate come fatti.
+Non segnalare scelte di stile o di brevità. Rispondi in modo diretto e sintetico.
 
 {_PERSONE}
 
