@@ -10,15 +10,17 @@
 """
 
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 
 import supabase_db as db
-from groq_ai import ErroreGroq, chiedi_con_riserva
+from groq_ai import ErroreGroq, chiedi_con_riserva, chiedi_json
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
 from prompt_storie import SISTEMA_RAGGRUPPA, SISTEMA_SINTESI, SISTEMA_VERIFICA
 
-GRUPPO_RAGGRUPPA = 4        # articoli nuovi per chiamata
+GRUPPO_RAGGRUPPA = 20       # articoli nuovi per chiamata: tanti insieme, così l'AI vede il quadro intero
+CARATTERI_RAGGRUPPA = 150   # per raggruppare bastano titolo e attacco
 GIORNI_STORIE_APERTE = 3    # una storia può ricevere sviluppi per 3 giorni
 MAX_STORIE_PER_GIRO = 12    # storie (ri)scritte per giro; le altre al giro dopo
 CARATTERI = 600
@@ -64,14 +66,14 @@ def raggruppa() -> int:
             ],
             "articoli_nuovi": [
                 {"id": a["id"], "fonte": a["fonte"], "titolo": a["titolo"],
-                 "testo": (a.get("testo") or "")[:CARATTERI]}
+                 "attacco": (a.get("testo") or "")[:CARATTERI_RAGGRUPPA]}
                 for a in gruppo
             ],
         }
         try:
             risposta, _ = chiedi_con_riserva(
                 SISTEMA_RAGGRUPPA, json.dumps(richiesta, ensure_ascii=False),
-                principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO, max_tokens=1500,
+                principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO, max_tokens=1800,
             )
         except Exception as ex:
             print(f"::warning::Raggruppamento non disponibile, riprovo al prossimo giro: {ex}")
@@ -123,15 +125,22 @@ def raggruppa() -> int:
 # ---------- 2-3. scrittura e verifica ----------
 
 def verifica(fonti: list[dict], testo: dict) -> tuple[bool, list]:
-    richiesta = {"articoli_fonte": fonti, "testo_da_controllare": testo}
+    """Controllo con un modello DIVERSO da quello che ha scritto.
+    Se qwen non risponde si usa gpt-oss come riserva; ma se qwen aveva già
+    iniziato a segnalare un problema (risposta tagliata con "ok": false),
+    il testo viene considerato bocciato."""
+    richiesta = json.dumps({"articoli_fonte": fonti, "testo_da_controllare": testo}, ensure_ascii=False)
     try:
-        r, _ = chiedi_con_riserva(
-            SISTEMA_VERIFICA, json.dumps(richiesta, ensure_ascii=False),
-            principale=MODELLO_CONTROLLO, riserva=MODELLO_PRINCIPALE, max_tokens=1000,
-        )
+        r = chiedi_json(MODELLO_CONTROLLO, SISTEMA_VERIFICA, richiesta, max_tokens=2000)
     except Exception as ex:
-        print(f"    verifica non disponibile ({ex}): segno da verificare")
-        return False, ["verifica non eseguita"]
+        if re.search(r'"ok"\s*:\s*false', str(ex)):
+            return False, [f"verifica interrotta mentre segnalava un problema: {str(ex)[:200]}"]
+        print(f"    verifica con {MODELLO_CONTROLLO} non disponibile, uso {MODELLO_PRINCIPALE}")
+        try:
+            r = chiedi_json(MODELLO_PRINCIPALE, SISTEMA_VERIFICA, richiesta, max_tokens=2000)
+        except Exception as ex2:
+            print(f"    verifica non disponibile ({ex2}): segno da verificare")
+            return False, ["verifica non eseguita"]
     ok = r.get("ok")
     ok = ok is True or str(ok).lower() == "true"
     return ok, r.get("problemi") or []
