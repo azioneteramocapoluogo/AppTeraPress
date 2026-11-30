@@ -8,7 +8,8 @@ import time
 
 import requests
 
-from modelli import LIMITE_TOKEN_MINUTO, MODELLO_CONTROLLO, MODELLO_PRINCIPALE, PAUSA_MINIMA
+from modelli import (LIMITE_TOKEN_MINUTO, MODELLO_CONTROLLO, MODELLO_PRINCIPALE,
+                     PAUSA_MINIMA, RAGIONAMENTO)
 
 URL_GROQ = "https://api.groq.com/openai/v1/chat/completions"
 CHIAVE = os.environ["GROQ_API_KEY"]
@@ -69,7 +70,7 @@ def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 2000)
         "temperature": 0.1,
         "max_tokens": max_tokens,
         "response_format": {"type": "json_object"},
-        "reasoning_effort": "low",
+        "reasoning_effort": RAGIONAMENTO.get(modello, "low"),
     }
     stima = _stima_token(sistema, utente, max_tokens)
     for _ in range(6):
