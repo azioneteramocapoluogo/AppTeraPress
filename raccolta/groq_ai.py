@@ -21,7 +21,8 @@ class ErroreGroq(Exception):
 
 
 def _estrai_json(testo: str) -> dict:
-    testo = (testo or "").strip()
+    # alcuni modelli (es. qwen) scrivono il ragionamento tra <think> e </think>
+    testo = re.sub(r"<think>.*?</think>", "", testo or "", flags=re.S).strip()
     try:
         return json.loads(testo)
     except json.JSONDecodeError:
