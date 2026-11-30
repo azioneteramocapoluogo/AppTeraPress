@@ -1,5 +1,5 @@
-"""Chiamate a Groq con: risposta JSON, attesa sui limiti (429),
-modello di riserva se il principale non risponde."""
+"""Chiamate a Groq con: risposta JSON, rispetto del limite di token al minuto,
+attesa sui 429, modello di riserva se il principale non risponde."""
 
 import json
 import os
@@ -8,12 +8,13 @@ import time
 
 import requests
 
-from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE, PAUSA_TRA_CHIAMATE
+from modelli import LIMITE_TOKEN_MINUTO, MODELLO_CONTROLLO, MODELLO_PRINCIPALE, PAUSA_MINIMA
 
 URL_GROQ = "https://api.groq.com/openai/v1/chat/completions"
 CHIAVE = os.environ["GROQ_API_KEY"]
 
-_ultima_chiamata: dict[str, float] = {}
+# token usati negli ultimi 60 secondi, per modello: [(istante, token stimati)]
+_uso: dict[str, list[tuple[float, int]]] = {}
 
 
 class ErroreGroq(Exception):
@@ -33,13 +34,32 @@ def _estrai_json(testo: str) -> dict:
     raise ErroreGroq(f"risposta non in JSON: {testo[:200]}")
 
 
-def _attendi_turno(modello: str) -> None:
-    trascorso = time.time() - _ultima_chiamata.get(modello, 0)
-    if trascorso < PAUSA_TRA_CHIAMATE:
-        time.sleep(PAUSA_TRA_CHIAMATE - trascorso)
+def _stima_token(sistema: str, utente: str, max_tokens: int) -> int:
+    # in italiano ~3,5 caratteri per token; contiamo anche la risposta massima
+    return int((len(sistema) + len(utente)) / 3.5) + max_tokens
 
 
-def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 3000) -> dict:
+def _attendi_turno(modello: str, stima: int) -> None:
+    """Aspetta finché nella finestra degli ultimi 60 secondi c'è spazio per questa chiamata."""
+    margine = int(LIMITE_TOKEN_MINUTO * 0.9)
+    while True:
+        ora = time.time()
+        finestra = [(t, k) for t, k in _uso.get(modello, []) if ora - t < 60]
+        _uso[modello] = finestra
+        if not finestra:
+            return
+        usati = sum(k for _, k in finestra)
+        trascorso = ora - finestra[-1][0]
+        if usati + stima <= margine and trascorso >= PAUSA_MINIMA:
+            return
+        if usati + stima > margine:
+            attesa = 60 - (ora - finestra[0][0]) + 1
+        else:
+            attesa = PAUSA_MINIMA - trascorso
+        time.sleep(max(1, attesa))
+
+
+def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 2000) -> dict:
     payload = {
         "model": modello,
         "messages": [
@@ -51,15 +71,16 @@ def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 3000)
         "response_format": {"type": "json_object"},
         "reasoning_effort": "low",
     }
-    for _ in range(5):
-        _attendi_turno(modello)
+    stima = _stima_token(sistema, utente, max_tokens)
+    for _ in range(6):
+        _attendi_turno(modello, stima)
         r = requests.post(
             URL_GROQ,
             headers={"Authorization": f"Bearer {CHIAVE}"},
             json=payload,
             timeout=90,
         )
-        _ultima_chiamata[modello] = time.time()
+        _uso.setdefault(modello, []).append((time.time(), stima))
 
         if r.status_code == 429:
             attesa = float(r.headers.get("retry-after", 30))
@@ -69,8 +90,13 @@ def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 3000)
             time.sleep(attesa + 1)
             continue
         if r.status_code == 400:
-            # se un parametro non è supportato da questo modello, lo togliamo e riproviamo
             tolto = False
+            # il modello non è riuscito a produrre JSON valido in modalità JSON:
+            # riproviamo senza modalità JSON e lo estraiamo noi dal testo
+            if "json_validate_failed" in r.text and "response_format" in payload:
+                payload.pop("response_format")
+                tolto = True
+            # parametri non supportati da questo modello
             for parametro in ("reasoning_effort", "response_format"):
                 if parametro in payload and parametro in r.text:
                     payload.pop(parametro)
@@ -95,5 +121,5 @@ def chiedi_con_riserva(sistema: str, utente: str, principale: str = MODELLO_PRIN
     try:
         return chiedi_json(principale, sistema, utente, **kw), principale
     except (ErroreGroq, requests.RequestException, ValueError) as ex:
-        print(f"    {principale} non disponibile ({ex}); passo a {riserva}")
+        print(f"    {principale} non disponibile ({str(ex)[:150]}); passo a {riserva}")
         return chiedi_json(riserva, sistema, utente, **kw), riserva
