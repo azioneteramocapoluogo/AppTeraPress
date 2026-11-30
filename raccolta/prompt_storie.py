@@ -52,8 +52,14 @@ Produci:
   (9-10 = crisi o atto decisivo, come dimissioni del sindaco o approvazione del bilancio;
    6-8 = polemica rilevante, delibera importante, presa di posizione di un partito;
    1-5 = dichiarazioni minori, comunicati di servizio, annunci di sedute);
-- "fotogramma": se ci sono articoli nuovi, {{"titolo": massimo 10 parole, "testo": massimo 45 parole}}
-  che racconta SOLO il passaggio nuovo; se non ci sono articoli nuovi, null.
+- "fotogrammi": un elenco con UN fotogramma per ogni passaggio nuovo distinto
+  (se non ci sono articoli nuovi, elenco vuoto). Ogni fotogramma:
+  {{"articoli": [id degli articoli nuovi che raccontano QUEL passaggio],
+    "titolo": massimo 10 parole, "testo": massimo 45 parole}}.
+  Il fotogramma racconta SOLO quello che dicono i suoi articoli: niente di altri articoli.
+  Se due testate raccontano lo stesso passaggio, un solo fotogramma con entrambi gli id.
+  Articoli nuovi su passaggi diversi (es. uno su un consigliere, uno su un altro) = fotogrammi separati.
+  Ogni articolo nuovo deve stare in un fotogramma.
 
 REGOLE
 - Usa solo le informazioni contenute negli articoli. Niente conoscenze esterne.
@@ -71,7 +77,7 @@ REGOLE
 
 Rispondi solo con JSON:
 {{"titolo": "...", "etichetta": "...", "sintesi": "...", "rilevanza": 7,
-  "fotogramma": {{"titolo": "...", "testo": "..."}}}}"""
+  "fotogrammi": [{{"articoli": [123], "titolo": "...", "testo": "..."}}]}}"""
 
 
 SISTEMA_VERIFICA = f"""Controlli i testi scritti da un altro modello per una rassegna stampa.
