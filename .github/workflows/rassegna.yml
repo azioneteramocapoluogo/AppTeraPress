@@ -1,0 +1,51 @@
+name: Rassegna delle 5:30
+
+on:
+  # La sveglia vera è Supabase (alle 5:15 ora italiana avvia questo workflow).
+  # Questo orario è solo una riserva: se la rassegna c'è già, il giro finisce subito.
+  schedule:
+    - cron: '41 5 * * *'
+  workflow_dispatch:
+    inputs:
+      data:
+        description: 'Giorno da raccontare (AAAA-MM-GG). Vuoto = ieri'
+        required: false
+        default: ''
+      forza:
+        description: 'Riscrivi anche se esiste già e rimanda la notifica'
+        type: boolean
+        default: false
+
+concurrency:
+  group: rassegna
+  cancel-in-progress: false
+
+jobs:
+  rassegna:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Scarica il codice
+        uses: actions/checkout@v5
+
+      - name: Installa Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: raccolta/requirements.txt
+
+      - name: Installa le librerie
+        run: pip install -r raccolta/requirements.txt
+
+      - name: Scrivi la rassegna e manda la notifica
+        run: python raccolta/rassegna.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          DATA_RASSEGNA: ${{ inputs.data }}
+          FORZA: ${{ inputs.forza }}
