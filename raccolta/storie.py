@@ -146,6 +146,71 @@ def verifica(fonti: list[dict], testo: dict) -> tuple[bool, list]:
     return ok, r.get("problemi") or []
 
 
+MAX_FOTOGRAMMI_PER_STORIA = 4
+
+
+def _link(a: dict) -> dict:
+    return {"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]}
+
+
+def prepara_fotogrammi(proposti: list, sviluppi: list, in_attesa: list) -> list[dict]:
+    """Un fotogramma per passaggio nuovo. La foto è SEMPRE quella di un articolo
+    raccontato dal fotogramma stesso: se nessuno dei suoi articoli ha la foto, niente foto."""
+    per_id = {a["id"]: a for a in in_attesa}
+    usati: set = set()
+    pronti = []
+    for f in proposti:
+        if not isinstance(f, dict) or not f.get("titolo"):
+            continue
+        ids = []
+        for x in f.get("articoli") or []:
+            try:
+                i = int(x)
+            except (TypeError, ValueError):
+                continue
+            if i in per_id and i not in usati and i not in ids:
+                ids.append(i)
+        if not ids:
+            continue
+        usati.update(ids)
+        pronti.append((ids, f["titolo"], f.get("testo"), False))
+
+    # articoli nuovi che l'AI non ha messo in nessun fotogramma (o verifica fallita):
+    # ognuno diventa un fotogramma col suo titolo originale, da verificare
+    for a in sviluppi:
+        if a["id"] not in usati:
+            usati.add(a["id"])
+            pronti.append(([a["id"]], a["titolo"], None, True))
+
+    risultato = []
+    for ids, titolo, testo_f, da_verificare in pronti:
+        articoli_f = sorted((per_id[i] for i in ids), key=lambda a: a.get("pubblicato_il") or "")
+        con_foto = [a for a in articoli_f if a.get("immagine_url")]
+        risultato.append({
+            "titolo": titolo[:300],
+            "testo": testo_f,
+            "immagine_url": con_foto[-1]["immagine_url"] if con_foto else None,
+            "fonti": sorted({a["fonte"] for a in articoli_f}),
+            "link": [_link(a) for a in articoli_f],
+            "da_verificare": da_verificare,
+            "_quando": articoli_f[-1].get("pubblicato_il") or "",
+        })
+
+    # le testate "stesso fatto" arrivate insieme finiscono nel fotogramma più recente (la foto la danno solo se il fotogramma non ne ha)
+    restanti = [a for a in in_attesa if a["id"] not in usati]
+    risultato.sort(key=lambda f: f["_quando"])
+    if risultato and restanti:
+        ultimo = risultato[-1]
+        ultimo["fonti"] = sorted(set(ultimo["fonti"]) | {a["fonte"] for a in restanti})
+        ultimo["link"] += [_link(a) for a in restanti]
+        if not ultimo["immagine_url"]:
+            foto = [a["immagine_url"] for a in restanti if a.get("immagine_url")]
+            ultimo["immagine_url"] = foto[-1] if foto else None
+    for f in risultato:
+        f.pop("_quando")
+    return risultato[-MAX_FOTOGRAMMI_PER_STORIA:]
+
+
 def scrivi_storia(storia: dict) -> None:
     sid = storia["id"]
     articoli = db.leggi("articoli", {
@@ -184,10 +249,13 @@ def scrivi_storia(storia: dict) -> None:
         print(f"::warning::Sintesi storia {sid} non disponibile, riprovo al prossimo giro: {ex}")
         return
 
-    fotogramma = testo.get("fotogramma") if sviluppi else None
+    proposti = testo.get("fotogrammi") if sviluppi else None
+    if not isinstance(proposti, list):
+        proposti = []
     da_controllare = {k: testo.get(k) for k in ("titolo", "sintesi")}
-    if fotogramma:
-        da_controllare["fotogramma"] = fotogramma
+    if proposti:
+        da_controllare["fotogrammi"] = [{"titolo": f.get("titolo"), "testo": f.get("testo")}
+                                        for f in proposti if isinstance(f, dict)]
     ok, problemi = verifica(fonti_ai, da_controllare)
 
     ultimo = articoli[-1]
@@ -225,21 +293,11 @@ def scrivi_storia(storia: dict) -> None:
     })
 
     if sviluppi:
-        if ok and fotogramma and fotogramma.get("titolo"):
-            f_titolo, f_testo, f_verif = fotogramma["titolo"], fotogramma.get("testo"), False
-        else:
-            f_titolo, f_testo, f_verif = sviluppi[-1]["titolo"], None, True
-        db.crea("fotogrammi", {
-            "storia_id": sid,
-            "titolo": f_titolo[:300],
-            "testo": f_testo,
-            "immagine_url": immagine,
-            "fonti": sorted({a["fonte"] for a in in_attesa}),
-            "link": [{"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]} for a in in_attesa],
-            "da_verificare": f_verif,
-        })
-        print(f"  ✚ storia {sid} [{rilevanza}/10] nuovo fotogramma: {f_titolo[:80]}"
-              + ("  (da verificare)" if f_verif else ""))
+        for f in prepara_fotogrammi(proposti if ok else [], sviluppi, in_attesa):
+            db.crea("fotogrammi", {"storia_id": sid, **f})
+            print(f"  ✚ storia {sid} [{rilevanza}/10] nuovo fotogramma: {f['titolo'][:80]}"
+                  + ("  (da verificare)" if f["da_verificare"] else "")
+                  + ("" if f["immagine_url"] else "  (senza foto)"))
     elif in_attesa:
         # solo "stesso fatto": aggiungo le testate all'ultimo fotogramma, senza riaccendere il pallino
         ultimi = db.leggi("fotogrammi", {
