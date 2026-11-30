@@ -1,6 +1,6 @@
 """TeraPress 2.0 · Tappa 2b · Storie.
 
-1. RAGGRUPPA (qwen): ogni articolo politico nuovo va in una storia aperta
+1. RAGGRUPPA (gpt-oss): ogni articolo politico nuovo va in una storia aperta
    (stesso fatto o sviluppo) oppure apre una storia nuova.
 2. SCRIVE (gpt-oss): titolo, etichetta, sintesi, rilevanza e, se ci sono
    sviluppi, un nuovo fotogramma (una nuova schermata nel cerchio).
@@ -18,10 +18,11 @@ from groq_ai import ErroreGroq, chiedi_con_riserva
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
 from prompt_storie import SISTEMA_RAGGRUPPA, SISTEMA_SINTESI, SISTEMA_VERIFICA
 
-GRUPPO_RAGGRUPPA = 6        # articoli nuovi per chiamata
+GRUPPO_RAGGRUPPA = 4        # articoli nuovi per chiamata
 GIORNI_STORIE_APERTE = 3    # una storia può ricevere sviluppi per 3 giorni
 MAX_STORIE_PER_GIRO = 12    # storie (ri)scritte per giro; le altre al giro dopo
-CARATTERI = 700
+CARATTERI = 600
+MAX_ARTICOLI_SINTESI = 10   # articoli mandati all'AI per scrivere una storia
 DECISIONI = {"stesso_fatto", "sviluppo", "nuova"}
 
 
@@ -49,7 +50,7 @@ def raggruppa() -> int:
         "select": "id,titolo,sintesi",
         "aggiornata_il": f"gte.{iso(adesso() - timedelta(days=GIORNI_STORIE_APERTE))}",
         "order": "aggiornata_il.desc",
-        "limit": "40",
+        "limit": "25",
     })
     print(f"Articoli politici da raggruppare: {len(nuovi)} · storie aperte: {len(aperte)}")
 
@@ -58,7 +59,7 @@ def raggruppa() -> int:
         gruppo = nuovi[i:i + GRUPPO_RAGGRUPPA]
         richiesta = {
             "storie_aperte": [
-                {"id": s["id"], "titolo": s["titolo"], "sintesi": (s.get("sintesi") or "")[:250]}
+                {"id": s["id"], "titolo": s["titolo"], "sintesi": (s.get("sintesi") or "")[:150]}
                 for s in aperte
             ],
             "articoli_nuovi": [
@@ -70,7 +71,7 @@ def raggruppa() -> int:
         try:
             risposta, _ = chiedi_con_riserva(
                 SISTEMA_RAGGRUPPA, json.dumps(richiesta, ensure_ascii=False),
-                principale=MODELLO_CONTROLLO, riserva=MODELLO_PRINCIPALE,
+                principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO, max_tokens=1500,
             )
         except Exception as ex:
             print(f"::warning::Raggruppamento non disponibile, riprovo al prossimo giro: {ex}")
@@ -126,7 +127,7 @@ def verifica(fonti: list[dict], testo: dict) -> tuple[bool, list]:
     try:
         r, _ = chiedi_con_riserva(
             SISTEMA_VERIFICA, json.dumps(richiesta, ensure_ascii=False),
-            principale=MODELLO_CONTROLLO, riserva=MODELLO_PRINCIPALE, max_tokens=1500,
+            principale=MODELLO_CONTROLLO, riserva=MODELLO_PRINCIPALE, max_tokens=1000,
         )
     except Exception as ex:
         print(f"    verifica non disponibile ({ex}): segno da verificare")
@@ -149,21 +150,26 @@ def scrivi_storia(storia: dict) -> None:
 
     in_attesa = [a for a in articoli if not a["in_fotogramma"]]
     sviluppi = [a for a in in_attesa if a["ruolo_storia"] in ("apertura", "sviluppo")]
-    da_mandare = articoli[-8:]   # gli 8 più recenti bastano per il contesto
-    for a in sviluppi:
-        if a not in da_mandare:
-            da_mandare.append(a)
+    # al massimo 10 articoli: prima gli sviluppi nuovi (i più recenti), poi il contesto
     ids_nuovi = {a["id"] for a in sviluppi}
+    scelti = sviluppi[-MAX_ARTICOLI_SINTESI:]
+    for a in reversed(articoli):
+        if len(scelti) >= MAX_ARTICOLI_SINTESI:
+            break
+        if a not in scelti:
+            scelti.append(a)
+    da_mandare = sorted(scelti, key=lambda a: a.get("pubblicato_il") or "")
+    caratteri = CARATTERI if len(da_mandare) <= 6 else 400
     fonti_ai = [
         {"id": a["id"], "fonte": a["fonte"], "titolo": a["titolo"],
-         "testo": (a.get("testo") or "")[:CARATTERI], "nuovo": a["id"] in ids_nuovi}
+         "testo": (a.get("testo") or "")[:caratteri], "nuovo": a["id"] in ids_nuovi}
         for a in da_mandare
     ]
 
     try:
         testo, modello = chiedi_con_riserva(
             SISTEMA_SINTESI, json.dumps({"articoli": fonti_ai}, ensure_ascii=False),
-            principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO,
+            principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO, max_tokens=2000,
         )
     except Exception as ex:
         print(f"::warning::Sintesi storia {sid} non disponibile, riprovo al prossimo giro: {ex}")
