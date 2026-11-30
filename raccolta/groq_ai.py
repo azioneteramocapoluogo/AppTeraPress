@@ -18,6 +18,10 @@ CHIAVE = os.environ["GROQ_API_KEY"]
 _uso: dict[str, list[tuple[float, int]]] = {}
 
 
+PROMEMORIA_OGGETTO = ("\n\nATTENZIONE: rispondi con UN SOLO oggetto JSON tra parentesi graffe { }, "
+                      "con i campi richiesti. Non rispondere con un elenco [ ].")
+
+
 class ErroreGroq(Exception):
     pass
 
@@ -73,6 +77,7 @@ def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 2000)
         "reasoning_effort": RAGIONAMENTO.get(modello, "low"),
     }
     stima = _stima_token(sistema, utente, max_tokens)
+    non_oggetto = 0
     for _ in range(6):
         _attendi_turno(modello, stima)
         r = requests.post(
@@ -111,7 +116,17 @@ def chiedi_json(modello: str, sistema: str, utente: str, max_tokens: int = 2000)
             raise ErroreGroq(f"{modello} {r.status_code}: {r.text[:300]}")
 
         contenuto = r.json()["choices"][0]["message"].get("content") or ""
-        return _estrai_json(contenuto)
+        risultato = _estrai_json(contenuto)
+        # a volte il modello risponde con un elenco [ ... ] invece che con un oggetto { ... }
+        if isinstance(risultato, list) and len(risultato) == 1 and isinstance(risultato[0], dict):
+            risultato = risultato[0]
+        if isinstance(risultato, dict):
+            return risultato
+        non_oggetto += 1
+        if non_oggetto > 2:
+            raise ErroreGroq(f"{modello} risponde con un elenco invece che con un oggetto JSON")
+        print(f"    {modello} ha risposto con un elenco invece che con un oggetto JSON: riprovo")
+        payload["messages"][1]["content"] = utente + PROMEMORIA_OGGETTO
     raise ErroreGroq(f"{modello}: troppi tentativi falliti")
 
 
