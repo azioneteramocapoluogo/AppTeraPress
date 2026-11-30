@@ -17,7 +17,13 @@ Ricevi le STORIE APERTE degli ultimi giorni e alcuni ARTICOLI NUOVI. Per ogni ar
 - "nuova": vicenda non presente tra le storie aperte → dai una "chiave" (N1, N2, ...), uguale per gli articoli nuovi che parlano della stessa nuova vicenda.
 
 REGOLE
-- Stessa vicenda = stesso oggetto concreto (stesso atto, stessa crisi, stessa opera). Non unire vicende diverse solo perché compare lo stesso politico.
+- Stessa vicenda = stesso oggetto concreto (stesso atto, stessa crisi, stessa opera, stesso problema).
+- Temi diversi sono storie diverse anche se escono lo stesso giorno o coinvolgono le stesse persone:
+  per esempio "allarme sui conti del Comune" e "la Giunta ridisegna gli incarichi" sono due storie distinte.
+- Annunci di sedute del consiglio comunale e convocazioni sono una storia a sé,
+  a meno che l'articolo parli soprattutto di una vicenda già aperta.
+- Le storie che apri tu con una chiave (N1, N2...) valgono anche per gli altri articoli dello stesso elenco:
+  ma unisci a una chiave solo articoli sullo stesso oggetto concreto.
 - La reazione di un partito o di un consigliere a un fatto è uno "sviluppo" della storia di quel fatto.
 - Nel dubbio tra "stesso_fatto" e "sviluppo", scegli "sviluppo" se l'articolo aggiunge una voce o un'informazione nuova.
 
