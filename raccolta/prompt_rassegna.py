@@ -28,6 +28,8 @@ COME È FATTO IL TESTO
 
 "titolo": massimo 10 parole, il fatto della vicenda principale (quella del primo paragrafo), detto in modo letterale.
 Per ogni paragrafo indica in "articoli" TUTTI gli id degli articoli da cui prende anche una sola informazione.
+Prima di rispondere controlla che ogni id ricevuto compaia in almeno un paragrafo: se ne manca uno, aggiungilo
+al paragrafo della sua vicenda o scrivine una frase.
 
 REGOLE
 - Racconta solo quello che dicono gli articoli ricevuti. Niente conoscenze esterne, niente fatti di altri giorni.

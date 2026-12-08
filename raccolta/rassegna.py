@@ -39,6 +39,7 @@ CARATTERI_RIPROVA = 5000     # se la prima scrittura non riesce, si riprova con 
 CARATTERI_CONTROLLO = 6000   # testo degli articoli mandato a qwen per controllare un paragrafo
 MAX_VOCI = 35                # oltre, le voci minori restano fuori (giornate eccezionali)
 SOMIGLIANZA_DOPPIONI = 0.5   # parole in comune oltre cui due articoli sono lo stesso pezzo
+MAX_CORREZIONI = 2           # tentativi di correzione di un paragrafo prima di usare i titoli
 ORA_NOTIFICA = (5, 30)
 PAROLE_AL_MINUTO = 170       # media tra lettura (~200) e ascolto (~150)
 
@@ -107,13 +108,16 @@ def _parole(a: dict) -> set[str]:
     return set(re.findall(r"[a-zà-ÿ0-9]{4,}", testo))
 
 
+RE_ETICHETTE = re.compile(r"^\s*(VIDEO|FOTO|AUDIO|INTERVISTA)\s*[|/:]\s*", re.I)
+
+
 def _titolo_leggibile(articoli: list[dict]) -> str:
-    """Preferisce un titolo non scritto tutto in maiuscolo."""
+    """Preferisce un titolo non scritto tutto in maiuscolo e toglie "VIDEO |" e simili."""
     normali = [a["titolo"] for a in articoli if not a["titolo"].isupper()]
-    if normali:
-        return normali[0]
-    t = articoli[0]["titolo"]
-    return t[:1] + t[1:].lower()
+    t = RE_ETICHETTE.sub("", normali[0] if normali else articoli[0]["titolo"]).strip()
+    if t.isupper():
+        t = t[:1] + t[1:].lower()
+    return t
 
 
 def voci_da(articoli: list[dict]) -> list[dict]:
@@ -188,10 +192,10 @@ def scrivi_bozza(g: date, voci: list[dict], caratteri: int) -> tuple[str, list[d
                 continue
             if i in ids and i not in citati:
                 citati.append(i)
-        paragrafi.append({"testo": str(p["testo"]).strip(), "articoli": citati})
+        paragrafi.append({"testo": correggi_nomi(str(p["testo"]).strip()), "articoli": citati})
     if not paragrafi:
         raise ValueError("la bozza non contiene paragrafi")
-    return str(bozza.get("titolo") or "").strip(), paragrafi
+    return correggi_nomi(str(bozza.get("titolo") or "").strip()), paragrafi
 
 
 # ---------- 3. controllo e correzione ----------
@@ -240,26 +244,34 @@ def controlla_paragrafo(i: int, par: dict, titolo: str | None, voci: list[dict],
         return {**par, "titolo": titolo, "esito": "non controllato", "problemi": problemi}
 
     print(f"  ⚠ paragrafo {i + 1}: {problemi}")
-    try:
-        corretto = chiedi_json(MODELLO_PRINCIPALE, SISTEMA_CORREZIONE, json.dumps({
-            "articoli_fonte": fonti, "testo_da_correggere": testo, "problemi": problemi,
-        }, ensure_ascii=False), max_tokens=1500)
-        nuovo = {"testo": str(corretto.get("testo") or "").strip() or par["testo"]}
+    tutti, attuale, da_correggere = list(problemi), testo, problemi
+    for giro in range(MAX_CORREZIONI):
+        try:
+            corretto = chiedi_json(MODELLO_PRINCIPALE, SISTEMA_CORREZIONE, json.dumps({
+                "articoli_fonte": fonti, "testo_da_correggere": attuale, "problemi": da_correggere,
+            }, ensure_ascii=False), max_tokens=1500)
+        except Exception as ex:
+            print(f"    correzione non riuscita: {str(ex)[:150]}")
+            break
+        attuale = {"testo": correggi_nomi(str(corretto.get("testo") or "").strip()) or attuale["testo"]}
         if titolo is not None:
-            nuovo["titolo"] = str(corretto.get("titolo") or "").strip() or titolo
-        ok2, problemi2 = controlla(fonti, nuovo)
-    except Exception as ex:
-        print(f"    correzione non riuscita: {str(ex)[:150]}")
-        ok2, problemi2, nuovo = False, problemi, testo
+            attuale["titolo"] = correggi_nomi(str(corretto.get("titolo") or "").strip()) or titolo
+        ok2, da_correggere = controlla(fonti, attuale)
+        if ok2:
+            print(f"  ✔ paragrafo {i + 1} corretto")
+            return {**par, "testo": attuale["testo"], "titolo": attuale.get("titolo"),
+                    "esito": "corretto", "problemi": tutti}
+        if ok2 is None:
+            print(f"  ? paragrafo {i + 1}: corretto ma non ricontrollato, resta da verificare")
+            return {**par, "testo": attuale["testo"], "titolo": attuale.get("titolo"),
+                    "esito": "non controllato", "problemi": tutti}
+        tutti += da_correggere
+        print(f"    dopo la correzione {giro + 1}: {da_correggere}")
 
-    if ok2:
-        print(f"  ✔ paragrafo {i + 1} corretto")
-        return {**par, "testo": nuovo["testo"], "titolo": nuovo.get("titolo"),
-                "esito": "corretto", "problemi": problemi}
     # meglio poco che sbagliato: al posto del paragrafo, i titoli delle testate
-    print(f"  ✘ paragrafo {i + 1}: resta sbagliato, uso i titoli delle testate ({problemi2})")
+    print(f"  ✘ paragrafo {i + 1}: resta sbagliato, uso i titoli delle testate")
     return {**par, "testo": paragrafo_di_riserva([per_id[x] for x in par["articoli"]] or voci),
-            "titolo": None, "esito": "sostituito", "problemi": problemi + problemi2}
+            "titolo": None, "esito": "sostituito", "problemi": tutti}
 
 
 # ---------- nomi storpiati ----------
