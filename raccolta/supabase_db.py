@@ -137,6 +137,24 @@ def crea(tabella: str, righe: list[dict] | dict) -> list[dict]:
     return r.json()
 
 
+def inserisci_nuovi(tabella: str, righe: list[dict], chiave: str) -> list[dict]:
+    """Inserisce le righe ignorando quelle già presenti (stessa chiave).
+    Restituisce solo le righe davvero nuove."""
+    nuove = []
+    for i in range(0, len(righe), 100):
+        r = requests.post(
+            _url(tabella),
+            params={"on_conflict": chiave},
+            headers={**HEADERS, "Prefer": "resolution=ignore-duplicates,return=representation"},
+            json=righe[i:i + 100],
+            timeout=30,
+        )
+        if not r.ok:
+            raise RuntimeError(f"Supabase {tabella} {r.status_code}: {r.text[:300]}")
+        nuove += r.json()
+    return nuove
+
+
 def aggiorna(tabella: str, filtri: dict, dati: dict) -> None:
     r = requests.patch(
         _url(tabella),
