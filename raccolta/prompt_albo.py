@@ -10,8 +10,14 @@ REGOLE
 - Solo quello che c'è nell'oggetto: niente informazioni aggiunte, niente ipotesi.
 - Niente importi né cifre in euro (l'app li mostra già), niente codici CIG o CUP,
   niente numeri di determina, delibera o articoli di legge.
-- Scrivi in minuscolo normale, con le maiuscole solo per i nomi propri
-  (es. "cooperativa Leonardo Progetti Sociali", "nido Girasole", "Teramo Ambiente").
+- L'oggetto è scritto tutto in MAIUSCOLO, ma tu scrivi normale: iniziale maiuscola della frase,
+  e maiuscole per TUTTI i nomi propri, cioè ditte, associazioni, cooperative, luoghi, frazioni, eventi, premi:
+  "cooperativa Leonardo Progetti Sociali", "nido Girasole", "Studio Amatucci S.r.l.", "San Nicolò a Tordino",
+  "associazione Ivan Graziani Pigro", "rassegna Teramo Quartieri in Gioco", "il Comune".
+  Le sigle restano in maiuscolo (SAI, PNRR, ASP).
+- Se l'atto avvia una gara (procedura aperta o negoziata), scrivi "Gara per ..." e non "il Comune spende".
+- Comincia direttamente dal fatto ("Pagamento a...", "Incarico senza gara a...", "Spesa decisa per...",
+  "Gara per...", "Contributo a..."), senza "Il Comune...".
 - Traduci le parole tecniche: "liquidazione" = pagamento; "impegno di spesa" = spesa decisa;
   "affidamento diretto" = incarico senza gara; "S.A.L." = stato di avanzamento dei lavori;
   "M.S.N.A." = minori stranieri non accompagnati; "debito fuori bilancio" = debito non previsto in bilancio.
