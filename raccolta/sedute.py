@@ -17,6 +17,7 @@ import requests
 import trafilatura
 from bs4 import BeautifulSoup
 
+import avvisi
 import supabase_db as db
 from groq_ai import chiedi_con_riserva
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
@@ -177,6 +178,12 @@ def unisci(seduta: dict, fonte: dict) -> None:
 
 
 def main() -> int:
+    # promemoria delle sedute già in calendario (la sera prima e poco prima dell'inizio)
+    try:
+        avvisi.promemoria_sedute()
+    except Exception as ex:
+        print(f"::warning::Promemoria delle sedute non inviati: {str(ex)[:200]}")
+
     documenti = dall_albo()
     try:
         notizie = dal_sito_del_comune()

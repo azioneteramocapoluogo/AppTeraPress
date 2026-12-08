@@ -1,7 +1,8 @@
 """Notifiche push sui telefoni tramite Firebase Cloud Messaging (API HTTP v1).
 
 Le notifiche vanno a un "tema" (topic): ogni telefono con l'app installata
-si iscrive da solo al tema "rassegna" (e più avanti "breaking"),
+si iscrive da solo ai temi che sceglie nelle impostazioni ("rassegna", "breaking",
+"sedute", "spese-50000", "storia-58"...),
 quindi non serve tenere un elenco di telefoni nel database.
 La chiave del server sta nel secret di GitHub FIREBASE_SERVICE_ACCOUNT."""
 
@@ -26,7 +27,7 @@ def _credenziali():
 
 
 def invia_tema(tema: str, titolo: str, corpo: str, dati: dict | None = None,
-               canale: str = "rassegna") -> bool:
+               canale: str = "rassegna", tag: str | None = None) -> bool:
     """Manda una notifica a tutti i telefoni iscritti al tema. True se è partita."""
     try:
         c = _credenziali()
@@ -48,7 +49,7 @@ def invia_tema(tema: str, titolo: str, corpo: str, dati: dict | None = None,
                 "priority": "high",
                 "notification": {
                     "channel_id": canale,
-                    "tag": tema,               # una nuova notifica dello stesso tema sostituisce la vecchia
+                    "tag": tag or tema,        # una nuova notifica con lo stesso tag sostituisce la vecchia
                     "icon": "ic_notifica",
                     "color": "#E5392B",
                 },

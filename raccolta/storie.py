@@ -14,6 +14,7 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 
+import avvisi
 import supabase_db as db
 from groq_ai import ErroreGroq, chiedi_con_riserva, chiedi_json
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
@@ -206,13 +207,14 @@ def prepara_fotogrammi(proposti: list, sviluppi: list, in_attesa: list) -> list[
         if not ultimo["immagine_url"]:
             foto = [a["immagine_url"] for a in restanti if a.get("immagine_url")]
             ultimo["immagine_url"] = foto[-1] if foto else None
-    for f in risultato:
-        f.pop("_quando")
+    # "_quando" (data dell'articolo più recente) resta: serve per le notizie urgenti, si toglie prima di salvare
     return risultato[-MAX_FOTOGRAMMI_PER_STORIA:]
 
 
-def scrivi_storia(storia: dict) -> None:
+def scrivi_storia(storia: dict) -> list[dict]:
+    """Scrive o aggiorna una storia. Restituisce le novità (fotogrammi nuovi) per le notifiche."""
     sid = storia["id"]
+    novita: list[dict] = []
     articoli = db.leggi("articoli", {
         "select": "id,fonte,titolo,testo,url,immagine_url,pubblicato_il,ruolo_storia,in_fotogramma",
         "storia_id": f"eq.{sid}",
@@ -220,7 +222,7 @@ def scrivi_storia(storia: dict) -> None:
     })
     if not articoli:
         db.aggiorna("storie", {"id": f"eq.{sid}"}, {"da_aggiornare": False})
-        return
+        return novita
 
     in_attesa = [a for a in articoli if not a["in_fotogramma"]]
     sviluppi = [a for a in in_attesa if a["ruolo_storia"] in ("apertura", "sviluppo")]
@@ -247,7 +249,7 @@ def scrivi_storia(storia: dict) -> None:
         )
     except Exception as ex:
         print(f"::warning::Sintesi storia {sid} non disponibile, riprovo al prossimo giro: {ex}")
-        return
+        return novita
 
     proposti = testo.get("fotogrammi") if sviluppi else None
     if not isinstance(proposti, list):
@@ -293,11 +295,29 @@ def scrivi_storia(storia: dict) -> None:
     })
 
     if sviluppi:
+        storia_nuova = any(a["ruolo_storia"] == "apertura" for a in sviluppi)
         for f in prepara_fotogrammi(proposti if ok else [], sviluppi, in_attesa):
-            db.crea("fotogrammi", {"storia_id": sid, **f})
+            quando = f.pop("_quando", "")
+            creato = db.crea("fotogrammi", {"storia_id": sid, **f})
             print(f"  ✚ storia {sid} [{rilevanza}/10] nuovo fotogramma: {f['titolo'][:80]}"
                   + ("  (da verificare)" if f["da_verificare"] else "")
                   + ("" if f["immagine_url"] else "  (senza foto)"))
+            if creato:
+                novita.append({
+                    "storia_id": sid,
+                    "fotogramma_id": creato[0]["id"],
+                    "storia_titolo": dati_storia["titolo"],
+                    "sintesi": dati_storia.get("sintesi"),
+                    "titolo": f["titolo"],
+                    "testo": f.get("testo"),
+                    "quando": quando,
+                })
+        # chi segue la storia riceve una notifica (le storie appena nate non le segue ancora nessuno)
+        if novita and not storia_nuova:
+            ultima = novita[-1]["titolo"]
+            altre = len(novita) - 1
+            testo_notifica = ultima if altre == 0 else f"{ultima} (e altre {altre} novità)"
+            db.aggiorna("storie", {"id": f"eq.{sid}"}, {"notifica_in_attesa": testo_notifica[:300]})
     elif in_attesa:
         # solo "stesso fatto": aggiungo le testate all'ultimo fotogramma, senza riaccendere il pallino
         ultimi = db.leggi("fotogrammi", {
@@ -315,9 +335,10 @@ def scrivi_storia(storia: dict) -> None:
 
     for a in in_attesa:
         db.aggiorna("articoli", {"id": f"eq.{a['id']}"}, {"in_fotogramma": True})
+    return novita
 
 
-def scrivi() -> int:
+def scrivi() -> list[dict]:
     storie = db.leggi("storie", {
         "select": "id",
         "da_aggiornare": "is.true",
@@ -325,9 +346,10 @@ def scrivi() -> int:
         "limit": str(MAX_STORIE_PER_GIRO),
     })
     print(f"Storie da scrivere o aggiornare: {len(storie)}")
+    novita = []
     for s in storie:
-        scrivi_storia(s)
-    return len(storie)
+        novita += scrivi_storia(s)
+    return novita
 
 
 # ---------- 4. pulizia ----------
@@ -339,8 +361,17 @@ def pulizia() -> None:
 
 def main() -> int:
     raggruppa()
-    scrivi()
+    novita = scrivi()
     pulizia()
+    # notifiche: notizie urgenti (in prova) e storie seguite
+    try:
+        avvisi.valuta_urgenze(novita)
+    except Exception as ex:
+        print(f"::warning::Urgenze non valutate: {str(ex)[:200]}")
+    try:
+        avvisi.invia_storie_seguite()
+    except Exception as ex:
+        print(f"::warning::Notifiche delle storie seguite non inviate: {str(ex)[:200]}")
     attive = db.leggi("storie_attive", {"select": "id,titolo,rilevanza"})
     print(f"Storie visibili nell'app adesso: {len(attive)}")
     for s in attive:

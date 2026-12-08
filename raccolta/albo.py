@@ -21,6 +21,7 @@ from urllib.parse import quote
 import requests
 from bs4 import BeautifulSoup
 
+import avvisi
 import supabase_db as db
 from groq_ai import chiedi_con_riserva
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
@@ -211,6 +212,10 @@ def main() -> int:
     letti = leggi_allegati()
     if letti:
         print(f"  allegati letti per {letti} atti")
+    try:
+        avvisi.avvisa_spese()
+    except Exception as ex:
+        print(f"::warning::Notifiche delle spese non inviate: {str(ex)[:200]}")
     return 0
 
 
