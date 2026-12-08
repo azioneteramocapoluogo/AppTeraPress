@@ -220,10 +220,14 @@ def paragrafo_di_riserva(voci_par: list[dict]) -> str:
     return "Dai titoli delle testate: " + " ".join(pezzi)
 
 
-def controlla_paragrafo(i: int, par: dict, titolo: str | None, voci: list[dict]) -> dict:
-    """Restituisce il paragrafo definitivo con l'esito del controllo."""
+def controlla_paragrafo(i: int, par: dict, titolo: str | None, voci: list[dict],
+                        non_citati: list[dict]) -> dict:
+    """Restituisce il paragrafo definitivo con l'esito del controllo.
+    Il controllo vede gli articoli del paragrafo più quelli che l'AI non ha citato da nessuna parte:
+    a volte li usa dimenticando di indicarne l'id, e senza di loro il controllo boccerebbe frasi giuste."""
     per_id = {v["id"]: v for v in voci}
     voci_par = [per_id[x] for x in par["articoli"]] or voci   # senza id: controllo su tutti gli articoli
+    voci_par = voci_par + [v for v in non_citati if v not in voci_par]
     fonti = per_ai(voci_par, CARATTERI_CONTROLLO, 300, 1500)
     testo = {"titolo": titolo, "testo": par["testo"]} if titolo is not None else {"testo": par["testo"]}
 
@@ -311,10 +315,11 @@ def scrivi_rassegna(g: date, voci: list[dict]) -> dict:
 
     definitivi = []
     for i, par in enumerate(bozza):
-        definitivi.append(controlla_paragrafo(i, par, titolo if i == 0 else None, voci))
+        definitivi.append(controlla_paragrafo(i, par, titolo if i == 0 else None, voci, fuori))
 
     titolo_finale = definitivi[0].get("titolo") or f"La politica di Teramo, {data_estesa(g)}"
-    ordine = [x for p in definitivi for x in p["articoli"]]
+    # le fonti nell'ordine del testo; in fondo gli articoli che l'AI non ha indicato
+    ordine = [x for p in definitivi for x in p["articoli"]] + [v["id"] for v in fuori]
     return {
         "titolo": correggi_nomi(titolo_finale)[:300],
         "paragrafi": [correggi_nomi(p["testo"]) for p in definitivi],
