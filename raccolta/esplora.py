@@ -1,7 +1,6 @@
 """Esplorazione temporanea (da cancellare): dettaglio degli atti dell'albo e convocazioni."""
 
 import re
-import xml.etree.ElementTree as ET
 
 import requests
 from bs4 import BeautifulSoup
@@ -10,48 +9,40 @@ S = requests.Session()
 S.headers["User-Agent"] = "Mozilla/5.0 (compatible; TeraPressBot/0.1; rassegna stampa personale)"
 BASE = "https://albo.tinnvision.cloud"
 
+import json
+for p in ["/api/pubblicazioni/2026-4415?ente=00174750679", "/api/pubblicazioni/2026-4414?ente=00174750679",
+          "/api/pubblicazioni?ente=00174750679"]:
+    d = S.get(BASE + p, timeout=30)
+    print(f"\n### {p} → {d.status_code} {d.headers.get('content-type')} {len(d.content)}")
+    print(d.text[:2500])
+
 r = S.get(f"{BASE}/?ente=00174750679", timeout=30)
 soup = BeautifulSoup(r.text, "html.parser")
-righe = soup.find_all("table")[0].find_all("tr")
-print("### RIGA HTML COMPLETA (2a riga)")
-print(str(righe[1])[:3000])
-print("\n### SCRIPT IN LINEA")
-for s in soup.find_all("script"):
-    if not s.get("src") and s.string and len(s.string.strip()) > 20:
-        print("----- script di", len(s.string), "caratteri")
-        print(s.string[:4000])
-print("\n### MODALE")
-m = soup.find(id="modalDettaglio")
-print(str(m)[:3000] if m else "nessuna modale")
-
-# possibili endpoint del dettaglio
-for p in ["/dettaglio?id=2026-4415&ente=00174750679", "/dettaglio?ente=00174750679&id=2026-4415",
-          "/pubblicazione?id=2026-4415&ente=00174750679", "/getDettaglio?id=2026-4415&ente=00174750679",
-          "/allegati?id=2026-4415&ente=00174750679"]:
-    try:
-        d = S.get(BASE + p, timeout=20)
-        print(f"\n### {p} → {d.status_code} {d.headers.get('content-type')} {len(d.content)}")
-        print(d.text[:600])
-    except Exception as ex:
-        print(p, ex)
-
-print("\n### XML: tipologie e convocazioni")
-x = S.get(f"{BASE}/export/xml?wich=&ente=00174750679", timeout=30)
-radice = ET.fromstring(x.content)
-ns = {"a": "http://it.tinn.albo/albo-schema"}
-tipi = {}
-for p in radice.findall("a:pubblicazione", ns):
-    t = (p.findtext("a:tipologia", "", ns) or "").strip()
-    tipi[t] = tipi.get(t, 0) + 1
-    ogg = (p.findtext("a:oggetto", "", ns) or "").strip()
-    if re.search(r"convoca|consiglio comunale|commission|seduta", ogg, re.I):
-        print("  ", p.findtext("a:progressivo", "", ns), "|", t, "|", p.findtext("a:periodo-pubblicazione", "", ns), "|", ogg[:260])
-print("tipologie:", tipi)
-date = {}
-for p in radice.findall("a:pubblicazione", ns):
-    inizio = (p.findtext("a:periodo-pubblicazione", "", ns) or "").split(" - ")[0]
+righe = soup.find_all("table")[0].find_all("tr")[1:]
+date, tipi = {}, {}
+print("\n### ATTI SU SEDUTE E CONVOCAZIONI")
+for tr in righe:
+    c = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+    if len(c) < 9:
+        continue
+    inizio = c[8].split(" - ")[0]
     date[inizio] = date.get(inizio, 0) + 1
-print("atti per giorno di inizio pubblicazione:", date)
+    tipo = re.sub(r"\s+NR\..*", "", c[3])
+    tipi[tipo] = tipi.get(tipo, 0) + 1
+    if re.search(r"convoca|consiglio comunale|commission|seduta", c[4], re.I):
+        print("  ", c[1], "|", c[3][:60], "|", c[8], "|", c[4][:300])
+print("atti per giorno:", date)
+print("tipologie:", tipi)
+importi = [c for c in (tr.find_all("td") for tr in righe)]
+print("\n### OGGETTI CON CIFRE (campione di 40)")
+n = 0
+for tr in righe:
+    c = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+    if len(c) >= 9 and re.search(r"\d{1,3}(\.\d{3})+,\d{2}|\beuro\b|€", c[4], re.I):
+        print("  ", c[4][-220:])
+        n += 1
+        if n >= 40:
+            break
 
 print("\n### NOTIZIE DEL COMUNE SULLE SEDUTE")
 for u in ["https://www.comune.teramo.it/it/news/lunedi-30-novembre-seduta-del-consiglio-comunale",
