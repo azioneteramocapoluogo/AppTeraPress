@@ -15,7 +15,7 @@ import json
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import quote
 
 import requests
@@ -23,7 +23,7 @@ from bs4 import BeautifulSoup
 
 import avvisi
 import supabase_db as db
-from groq_ai import chiedi_con_riserva
+from groq_ai import chiedi_con_riserva, chiedi_json
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
 from prompt_albo import SISTEMA_ALBO
 
@@ -40,7 +40,10 @@ INTESTAZIONI_API = {
 }
 SOGLIA = 5000                 # spese "rilevanti", in euro
 DESCRIZIONI_PER_CHIAMATA = 15
-MAX_DESCRIZIONI = 45          # per giro; le altre al giro dopo
+MAX_DESCRIZIONI = 45          # atti recenti per giro (gpt-oss); gli altri al giro dopo
+MAX_STORICO = 15              # atti vecchi (dello storico) per giro, con qwen: pochi alla volta per non consumare i token
+GIORNI_RECENTI = 20
+FASI = {"impegno", "pagamento", "gara"}
 
 # una cifra in euro: "€ 30.834,00", "€.14.125,50", "EURO 2659,94", "219,74 EURO"
 _NUMERO = r"(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?)"
@@ -50,6 +53,59 @@ RE_IMPORTO = [
 ]
 RE_ENTRATA = re.compile(r"accertament\w*\s+(?:di\s+|d['’]\s*)?entrat|introit|riscossion|incass", re.I)
 RE_CIFRE_EURO = re.compile(r"€|\beuro\b|\d{1,3}\.\d{3}", re.I)
+
+# prima classificazione con le regole: l'AI la corregge quando scrive la descrizione
+RE_PAGAMENTO = re.compile(r"liquidaz|\bs\.?\s?a\.?\s?l\.?\b|stato di avanzamento|a saldo|\bfattur|pagament|rimbors", re.I)
+RE_AGGIUDICA = re.compile(r"aggiudicaz|affidamento diretto", re.I)
+RE_GARA = re.compile(r"procedura aperta|procedura negoziata|a contrarre|indizione|base d.asta|base di gara", re.I)
+
+AREE = [
+    ("WELFARE", "Welfare e sociale"),
+    ("LAVORI PUBBLICI", "Lavori pubblici"),
+    ("URBANISTICA", "Urbanistica e ambiente"),
+    ("RISORSE UMANE", "Scuola e personale"),
+    ("EDUCATIV", "Scuola e personale"),
+    ("CULTURA", "Cultura, sport, commercio"),
+    ("PRODUTTIVE", "Cultura, sport, commercio"),
+    ("POLIZIA", "Polizia locale"),
+    ("FINANZIARI", "Bilancio e tributi"),
+    ("TRIBUTI", "Bilancio e tributi"),
+    ("AVVOCATURA", "Avvocatura"),
+    ("GABINETTO", "Sindaco e segreteria"),
+    ("SEGRETER", "Sindaco e segreteria"),
+]
+
+
+def fase_da_regole(oggetto: str) -> str:
+    if RE_PAGAMENTO.search(oggetto or ""):
+        return "pagamento"
+    if RE_AGGIUDICA.search(oggetto or ""):
+        return "impegno"
+    if RE_GARA.search(oggetto or ""):
+        return "gara"
+    return "impegno"
+
+
+def area_breve(provenienza: str | None) -> str:
+    p = (provenienza or "").upper()
+    for parola, nome in AREE:
+        if parola in p:
+            return nome
+    return "Altri uffici"
+
+
+_FORME = re.compile(r"\b(s\.?\s?r\.?\s?l\.?s?|s\.?\s?p\.?\s?a\.?|s\.?\s?n\.?\s?c\.?|s\.?\s?a\.?\s?s\.?|a\.?\s?r\.?\s?l\.?|"
+                    r"soc(?:ietà|ieta)?\.?|coop(?:erativa)?\.?|sociale|onlus|aps|ets|odv|ditta|impresa|associazione|ass\.)(?=\s|$|[.,;])", re.I)
+
+
+def chiave_beneficiario(nome: str | None) -> str | None:
+    """Nome normalizzato per raggruppare lo stesso beneficiario scritto in modi diversi."""
+    if not nome:
+        return None
+    t = _FORME.sub(" ", nome.lower())
+    t = re.sub(r"[^0-9a-zàèéìòù ]", " ", t)
+    t = " ".join(t.split())
+    return t or None
 
 
 def importo(oggetto: str) -> float | None:
@@ -102,49 +158,84 @@ def leggi_albo() -> list[dict]:
             "importo": cifra,
             "entrata": bool(cifra and RE_ENTRATA.search(oggetto)),
             "reg_generale": c[5] if c[5] not in ("", "0") else None,
+            "fase": fase_da_regole(oggetto),
+            "area": area_breve(c[2]),
         })
     return atti
 
 
-def descrivi() -> int:
-    """Una riga in italiano semplice per le spese da 5.000 euro in su che non l'hanno ancora."""
-    da_fare = db.leggi("albo_atti", {
-        "select": "numero,tipologia,oggetto",
-        "descrizione": "is.null",
-        "importo": f"gte.{SOGLIA}",
-        "entrata": "is.false",
-        "order": "pubblicato_dal.desc",
-        "limit": str(MAX_DESCRIZIONI),
-    })
+def _classifica(da_fare: list[dict], principale: str, riserva: str | None) -> int:
+    """Per ogni spesa: riga in italiano semplice, fase (impegno, pagamento, gara) e beneficiario."""
     scritte = 0
     for i in range(0, len(da_fare), DESCRIZIONI_PER_CHIAMATA):
         gruppo = da_fare[i:i + DESCRIZIONI_PER_CHIAMATA]
         richiesta = json.dumps({"atti": [{"numero": a["numero"], "tipologia": a["tipologia"],
                                           "oggetto": a["oggetto"][:700]} for a in gruppo]}, ensure_ascii=False)
         try:
-            risposta, _ = chiedi_con_riserva(SISTEMA_ALBO, richiesta, principale=MODELLO_PRINCIPALE,
-                                             riserva=MODELLO_CONTROLLO, max_tokens=2000)
+            if riserva:
+                risposta, _ = chiedi_con_riserva(SISTEMA_ALBO, richiesta, principale=principale,
+                                                 riserva=riserva, max_tokens=2400)
+            else:
+                risposta = chiedi_json(principale, SISTEMA_ALBO, richiesta, max_tokens=2400)
         except Exception as ex:
             print(f"::warning::Descrizioni dell'albo non disponibili, riprovo al prossimo giro: {str(ex)[:200]}")
             break
         validi = {a["numero"] for a in gruppo}
         for d in risposta.get("descrizioni") or []:
-            numero, testo = str(d.get("numero") or ""), str(d.get("testo") or "").strip()
-            # l'AI non deve scrivere cifre in euro: l'importo vero lo mostra l'app
-            if numero not in validi or not testo or len(testo) > 220 or RE_CIFRE_EURO.search(testo):
+            numero = str(d.get("numero") or "")
+            if numero not in validi:
                 continue
-            db.aggiorna("albo_atti", {"numero": f"eq.{numero}"}, {"descrizione": testo[:1].upper() + testo[1:]})
+            dati: dict = {"classificata": True}
+            testo = str(d.get("testo") or "").strip()
+            # l'AI non deve scrivere cifre in euro: l'importo vero lo mostra l'app
+            if testo and len(testo) <= 220 and not RE_CIFRE_EURO.search(testo):
+                dati["descrizione"] = testo[:1].upper() + testo[1:]
+            fase = str(d.get("fase") or "").strip().lower()
+            if fase in FASI:
+                dati["fase"] = fase
+            beneficiario = d.get("beneficiario")
+            if isinstance(beneficiario, str) and 2 < len(beneficiario.strip()) <= 120 and fase != "gara":
+                dati["beneficiario"] = beneficiario.strip()
+                dati["beneficiario_chiave"] = chiave_beneficiario(beneficiario)
+            db.aggiorna("albo_atti", {"numero": f"eq.{numero}"}, dati)
             scritte += 1
     return scritte
 
 
-def allegati_di(numero: str, sessione: requests.Session) -> list[dict] | None:
-    """Gli allegati di un atto dall'API dell'albo (None se l'API non risponde: si riprova)."""
+def descrivi() -> int:
+    """Spese da 5.000 euro in su non ancora classificate: prima le recenti (gpt-oss),
+    poi poche alla volta quelle dello storico (qwen, per non consumare i token di gpt-oss)."""
+    recenti = (datetime.now().date() - timedelta(days=GIORNI_RECENTI)).isoformat()
+    base = {"select": "numero,tipologia,oggetto", "classificata": "is.false",
+            "importo": f"gte.{SOGLIA}", "entrata": "is.false"}
+    nuove = db.leggi("albo_atti", {**base, "pubblicato_dal": f"gte.{recenti}",
+                                   "order": "pubblicato_dal.desc", "limit": str(MAX_DESCRIZIONI)})
+    scritte = _classifica(nuove, MODELLO_PRINCIPALE, MODELLO_CONTROLLO)
+    vecchie = db.leggi("albo_atti", {**base, "pubblicato_dal": f"lt.{recenti}",
+                                     "order": "importo.desc", "limit": str(MAX_STORICO)})
+    if vecchie:
+        scritte += _classifica(vecchie, MODELLO_CONTROLLO, None)
+    return scritte
+
+
+def dettaglio(numero: str, sessione: requests.Session) -> dict | None:
+    """Il dettaglio di un atto dall'API dell'albo (None se l'API non risponde). Funziona anche per gli atti scaduti."""
     r = sessione.get(f"{BASE_ALBO}/api/pubblicazioni/{numero.replace('/', '-')}",
                      params={"ente": ENTE}, headers=INTESTAZIONI_API, timeout=30)
     if not r.ok or "json" not in (r.headers.get("content-type") or ""):
         return None
-    dati = r.json()
+    return r.json()
+
+
+def allegati_di(numero: str, sessione: requests.Session) -> list[dict] | None:
+    """Gli allegati di un atto dall'API dell'albo (None se l'API non risponde: si riprova)."""
+    dati = dettaglio(numero, sessione)
+    if dati is None:
+        return None
+    return allegati_da(dati)
+
+
+def allegati_da(dati: dict) -> list[dict]:
     pub = dati.get("pubblicazioneAlbo") or {}
     annullata = ((dati.get("datiClient") or {}).get("annullamento") or {}).get("isAnnullata")
     if annullata:

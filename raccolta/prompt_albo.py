@@ -23,7 +23,20 @@ REGOLE
   "M.S.N.A." = minori stranieri non accompagnati; "debito fuori bilancio" = debito non previsto in bilancio.
 - Tono neutro, niente giudizi.
 
-Rispondi solo con JSON: {"descrizioni": [{"numero": "2026/4415", "testo": "..."}]}"""
+Per ogni atto scrivi anche:
+- "fase", una sola di queste tre parole:
+  "pagamento" se il Comune paga soldi già decisi (liquidazione, stato di avanzamento, fattura, saldo, rimborso,
+  contributo liquidato);
+  "gara" se avvia una gara per scegliere chi farà il lavoro o il servizio (procedura aperta o negoziata,
+  determina a contrarre, indizione);
+  "impegno" se decide una spesa, affida un incarico o un lavoro, aggiudica una gara, concede un contributo,
+  approva una perizia o una variante.
+- "beneficiario": chi riceve i soldi, se l'oggetto lo dice: ditta, cooperativa, associazione, professionista
+  o ente, con le maiuscole giuste (es. "Cooperativa Leonardo Progetti Sociali", "Gi.Do.Gi. S.r.l.", "ASP 1 Teramo").
+  null se l'oggetto non lo dice, se è una gara, se sono più soggetti diversi o se è un privato cittadino.
+
+Rispondi solo con JSON:
+{"descrizioni": [{"numero": "2026/4415", "testo": "...", "fase": "pagamento", "beneficiario": "..."}]}"""
 
 
 SISTEMA_SEDUTE = """Estrai dal testo le sedute di organi del Comune di Teramo che vengono CONVOCATE o ANNUNCIATE:

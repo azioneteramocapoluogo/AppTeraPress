@@ -1,0 +1,43 @@
+name: Storico dell'albo
+
+# Si lancia a mano (o da Supabase con avvia_workflow('storico.yml')):
+# recupera dall'API dell'albo tutti gli atti dell'anno già scaduti.
+on:
+  workflow_dispatch:
+    inputs:
+      anno:
+        description: "Anno da recuperare (vuoto = anno in corso)"
+        required: false
+        default: ""
+
+concurrency:
+  group: storico
+  cancel-in-progress: false
+
+jobs:
+  storico:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - name: Scarica il codice
+        uses: actions/checkout@v5
+
+      - name: Installa Python 3.12
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: raccolta/requirements.txt
+
+      - name: Installa le librerie
+        run: pip install -r raccolta/requirements.txt
+
+      - name: Recupera gli atti dell'anno
+        run: python raccolta/storico.py
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          ANNO_STORICO: ${{ github.event.inputs.anno }}
