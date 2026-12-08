@@ -94,7 +94,8 @@ o ne derivi direttamente. Segnala:
 - opinioni di un giornale presentate come fatti;
 - richieste, giudizi o critiche scritti senza dire chi li fa (es. "è stato sollecitato", "considerata inaccettabile");
 - frasi tra virgolette che non sono parole esatte degli articoli;
-- errori di battitura e parole storpiate (es. "sindamo" invece di "sindaco").
+- errori di battitura e parole storpiate (es. "sindamo" invece di "sindaco");
+- organi scambiati (es. "Consiglio comunale" quando l'articolo parla di una commissione, "Comune" invece di "Regione").
 Non segnalare scelte di stile o di brevità. Rispondi in modo diretto e sintetico.
 
 {_PERSONE}
