@@ -34,6 +34,9 @@ Per ogni atto scrivi anche:
 - "beneficiario": chi riceve i soldi, se l'oggetto lo dice: ditta, cooperativa, associazione, professionista
   o ente, con le maiuscole giuste (es. "Cooperativa Leonardo Progetti Sociali", "Gi.Do.Gi. S.r.l.", "ASP 1 Teramo").
   null se l'oggetto non lo dice, se è una gara, se sono più soggetti diversi o se è un privato cittadino.
+  Scrivi il nome completo come nell'atto, senza abbreviarlo: attenzione ai cognomi che iniziano con
+  Di, De, Del, Della, D' (es. "DITTA DI SABATINO GIUSEPPE" = "Di Sabatino Giuseppe & C. S.r.l.").
+  Anche qui niente maiuscolo: "CINGOLI NICOLA & FIGLIO SRL" = "Cingoli Nicola & Figlio S.r.l.".
 
 Rispondi solo con JSON:
 {"descrizioni": [{"numero": "2026/4415", "testo": "...", "fase": "pagamento", "beneficiario": "..."}]}"""
