@@ -6,13 +6,17 @@
    e segna le entrate del Comune, che non sono spese.
 3. Per le spese da 5.000 euro in su gpt-oss scrive una riga in italiano semplice.
    L'importo resta quello letto nell'atto: l'AI non lo scrive e non lo tocca.
+4. Per ogni atto legge l'elenco degli allegati (i PDF della determina, della delibera...) dall'API
+   dell'albo e salva i link per scaricarli. I link restano validi anche dopo la pubblicazione.
 Se il sito dell'albo non risponde, il giro finisce con un avviso e riprova all'ora dopo.
 """
 
 import json
 import re
 import sys
+import time
 from datetime import datetime
+from urllib.parse import quote
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,7 +26,17 @@ from groq_ai import chiedi_con_riserva
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
 from prompt_albo import SISTEMA_ALBO
 
-URL_ALBO = "https://albo.tinnvision.cloud/?ente=00174750679"
+BASE_ALBO = "https://albo.tinnvision.cloud"
+ENTE = "00174750679"
+URL_ALBO = f"{BASE_ALBO}/?ente={ENTE}"
+MAX_ALLEGATI = 300            # atti di cui leggere gli allegati per giro
+# l'API del dettaglio risponde solo alle richieste fatte "dalla pagina" (come fa il sito con jQuery)
+INTESTAZIONI_API = {
+    "User-Agent": "Mozilla/5.0 (compatible; TeraPressBot/0.1; rassegna stampa personale)",
+    "X-Requested-With": "XMLHttpRequest",
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Referer": URL_ALBO,
+}
 SOGLIA = 5000                 # spese "rilevanti", in euro
 DESCRIZIONI_PER_CHIAMATA = 15
 MAX_DESCRIZIONI = 45          # per giro; le altre al giro dopo
@@ -123,6 +137,57 @@ def descrivi() -> int:
     return scritte
 
 
+def allegati_di(numero: str, sessione: requests.Session) -> list[dict] | None:
+    """Gli allegati di un atto dall'API dell'albo (None se l'API non risponde: si riprova)."""
+    r = sessione.get(f"{BASE_ALBO}/api/pubblicazioni/{numero.replace('/', '-')}",
+                     params={"ente": ENTE}, headers=INTESTAZIONI_API, timeout=30)
+    if not r.ok or "json" not in (r.headers.get("content-type") or ""):
+        return None
+    dati = r.json()
+    pub = dati.get("pubblicazioneAlbo") or {}
+    annullata = ((dati.get("datiClient") or {}).get("annullamento") or {}).get("isAnnullata")
+    if annullata:
+        return []
+    allegati = []
+    for a in (dati.get("allegati") or {}).get("items") or []:
+        nome = str(a.get("NOMEALLEGATO") or "").strip()
+        if not nome or a.get("PROGRESSIVO") is None:
+            continue
+        codice = f"{pub.get('ANNO')}_{pub.get('PROGRESSIVO')}_{a.get('PROGRESSIVO')}_{quote(str(a.get('tipoAllegato') or 'ALLEG'))}"
+        allegati.append({
+            "nome": nome,
+            "descrizione": str(a.get("DESCALLEGATO") or "").strip() or None,
+            "url": f"{BASE_ALBO}/allegati/{codice}?ente={ENTE}",
+        })
+    return allegati
+
+
+def leggi_allegati() -> int:
+    da_fare = db.leggi("albo_atti", {
+        "select": "numero",
+        "allegati": "is.null",
+        "order": "pubblicato_dal.desc",
+        "limit": str(MAX_ALLEGATI),
+    })
+    sessione = requests.Session()
+    letti = falliti = 0
+    for a in da_fare:
+        try:
+            allegati = allegati_di(a["numero"], sessione)
+        except (requests.RequestException, ValueError):
+            allegati = None
+        if allegati is None:
+            falliti += 1
+            if falliti >= 5 and letti == 0:
+                print("::warning::API degli allegati dell'albo non disponibile, riprovo al prossimo giro")
+                break
+            continue
+        db.aggiorna("albo_atti", {"numero": f"eq.{a['numero']}"}, {"allegati": allegati})
+        letti += 1
+        time.sleep(0.2)   # cortesia verso il sito
+    return letti
+
+
 def main() -> int:
     try:
         atti = leggi_albo()
@@ -143,6 +208,9 @@ def main() -> int:
     scritte = descrivi()
     if scritte:
         print(f"  descrizioni in italiano semplice scritte: {scritte}")
+    letti = leggi_allegati()
+    if letti:
+        print(f"  allegati letti per {letti} atti")
     return 0
 
 
