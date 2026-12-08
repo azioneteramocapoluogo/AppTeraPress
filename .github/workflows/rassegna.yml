@@ -15,6 +15,10 @@ on:
         description: 'Riscrivi anche se esiste già e rimanda la notifica'
         type: boolean
         default: false
+      prova:
+        description: 'Prova: scrivi la rassegna in rassegne_prova, senza app e senza notifica'
+        type: boolean
+        default: false
 
 concurrency:
   group: rassegna
@@ -49,3 +53,4 @@ jobs:
           FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           DATA_RASSEGNA: ${{ inputs.data }}
           FORZA: ${{ inputs.forza }}
+          PROVA: ${{ inputs.prova }}

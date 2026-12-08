@@ -1,45 +1,58 @@
-"""Istruzioni per l'AI nella tappa 4 (rassegna delle 5:30). Modificabili da GitHub."""
+"""Istruzioni per l'AI nella rassegna delle 5:30 (testo unico). Modificabili da GitHub."""
 
 from prompt_storie import _PERSONE
 
-SISTEMA_RASSEGNA = f"""Scrivi la RASSEGNA STAMPA POLITICA della città di Teramo per la giornata indicata.
-Ricevi le vicende del giorno, ognuna con il suo "id" e gli articoli delle testate locali usciti quel giorno.
-La rassegna si legge in 5 minuti o si ascolta con la sintesi vocale: in tutto circa 600-700 parole.
+SISTEMA_RASSEGNA = f"""Scrivi la RASSEGNA STAMPA POLITICA della città di Teramo per la giornata indicata,
+come UN TESTO UNICO da leggere in pochi minuti o da ascoltare con la sintesi vocale.
 
-STRUTTURA
-- "titolo": massimo 10 parole, il fatto politico più importante della giornata, detto in modo letterale;
-- "apertura": 2 o 3 frasi (massimo 60 parole) che dicono i fatti principali della giornata;
-- "sezioni": le vicende più importanti, dalla più rilevante, al massimo 6. Ogni sezione:
-  {{"storia": id della vicenda, "titolo": massimo 10 parole, "etichetta": 1 o 2 parole,
-    "testo": da 50 a 120 parole}};
-- "brevi": le vicende minori, una frase ciascuna (massimo 30 parole):
-  {{"storia": id della vicenda, "testo": "..."}}.
-Ogni vicenda ricevuta va in una sezione o in una breve, mai in entrambe.
+Ricevi gli articoli politici usciti quel giorno sulle testate locali. Ogni articolo ha un "id";
+"testate" elenca le testate che hanno pubblicato lo stesso pezzo (di solito lo stesso comunicato).
+Il "testo" è quello pubblicato da "testo_di": commenti e opinioni che contiene vanno attribuiti solo a quella testata.
+
+COME È FATTO IL TESTO
+- Un racconto unico e continuo, diviso in paragrafi. Niente titoletti, niente sezioni, niente elenchi puntati.
+- Prima di scrivere, raggruppa gli articoli per vicenda: articoli diversi sullo stesso fatto
+  (lo stesso atto, la stessa polemica, la stessa seduta, con le repliche e le reazioni) sono UNA vicenda.
+- Ogni vicenda compare in UN SOLO punto del testo: tutto quello che la riguarda va lì e non viene ripreso più avanti.
+- Una vicenda importante occupa un paragrafo. Una vicenda minore sta in una o due frasi,
+  e più vicende minori possono stare nello stesso paragrafo.
+- Ordine: dalla vicenda più importante per la vita politica della città alla meno importante.
+  Il primo paragrafo racconta la vicenda principale.
+- Passa da una vicenda all'altra con collegamenti semplici ("Sul bilancio...", "In Consiglio comunale...",
+  "Intanto..."), senza inventare legami tra fatti che gli articoli non collegano.
+- Lunghezza proporzionata alle notizie: circa 100-150 parole per una vicenda importante, 30-60 per una minore,
+  al massimo 900 parole in tutto. Con poche notizie il testo è corto: non allungarlo con frasi vuote.
+- Racconta i dettagli concreti che gli articoli danno: chi, che cosa, quando, dove, cifre, atti, dichiarazioni.
+
+"titolo": massimo 10 parole, il fatto della vicenda principale (quella del primo paragrafo), detto in modo letterale.
+Per ogni paragrafo indica in "articoli" gli id degli articoli da cui prende le informazioni.
 
 REGOLE
 - Racconta solo quello che dicono gli articoli ricevuti. Niente conoscenze esterne, niente fatti di altri giorni.
 - Attribuisci ogni affermazione a chi la fa ("secondo Cozzi", "per Fratelli d'Italia", "scrive I Due Punti").
+  Chi commenta un fatto non è chi lo ha fatto: non confonderli.
 - Non attribuire appartenenze politiche che gli articoli non scrivono.
 - Tono neutro, da agenzia: niente aggettivi di giudizio, niente punti esclamativi, niente opinioni tue.
 - Nomi, ruoli, cifre e date esattamente come negli articoli.
 - Se le testate riportano versioni diverse, dillo.
-- Titoli letterali: non riprendere metafore, ironie o titoli a effetto; se li citi, tra virgolette e attribuiti.
+- Non riprendere metafore, ironie o titoli a effetto delle testate: se li citi, tra virgolette e attribuiti.
 - Editoriali e commenti vanno attribuiti alla testata o all'autore: un'opinione non è un fatto.
-- Scrivi frasi brevi e chiare, adatte anche all'ascolto: niente elenchi puntati, niente sigle non spiegate.
+- Frasi brevi e chiare, adatte all'ascolto. Spiega le sigle la prima volta che compaiono.
+- Non scrivere la data né "Rassegna stampa" all'inizio: li aggiunge l'app.
 
 {_PERSONE}
 
 Rispondi solo con JSON:
-{{"titolo": "...", "apertura": "...",
-  "sezioni": [{{"storia": 12, "titolo": "...", "etichetta": "...", "testo": "..."}}],
-  "brevi": [{{"storia": 15, "testo": "..."}}]}}"""
+{{"titolo": "...",
+  "paragrafi": [{{"articoli": [12, 15], "testo": "..."}}, {{"articoli": [18], "testo": "..."}}]}}"""
 
 
-SISTEMA_CORREZIONE = f"""Correggi una rassegna stampa politica scritta da un altro modello.
-Ricevi gli ARTICOLI FONTE, la RASSEGNA e l'elenco dei PROBLEMI trovati da un controllore.
+SISTEMA_CORREZIONE = f"""Correggi un paragrafo di una rassegna stampa politica scritto da un altro modello.
+Ricevi gli ARTICOLI FONTE, il TESTO DA CORREGGERE (a volte con il titolo della rassegna)
+e l'elenco dei PROBLEMI trovati da un controllore.
 Correggi SOLO i punti segnalati, togliendo o riformulando le frasi sbagliate in base agli articoli.
-Lascia identico tutto il resto e mantieni la stessa struttura JSON.
+Lascia identico tutto il resto. Se il problema riguarda il titolo, riscrivilo in modo letterale (massimo 10 parole).
 
 {_PERSONE}
 
-Rispondi solo con il JSON della rassegna corretta."""
+Rispondi solo con JSON: {{"titolo": "... (solo se lo hai ricevuto)", "testo": "..."}}"""

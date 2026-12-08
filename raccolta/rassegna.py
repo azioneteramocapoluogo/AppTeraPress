@@ -1,33 +1,44 @@
-"""TeraPress 2.0 · Tappa 4 · Rassegna stampa delle 5:30.
+"""TeraPress 2.0 · Rassegna stampa delle 5:30 · testo unico.
 
-1. Prende gli articoli politici di IERI (ora italiana), raggruppati per storia.
-2. gpt-oss scrive la rassegna: titolo, apertura, sezioni, brevi (~5 minuti).
-3. qwen la controlla; se trova errori, gpt-oss corregge solo quei punti e qwen ricontrolla.
-4. La salva nella tabella "rassegne" (archivio) e alle 5:30 manda la notifica.
+1. Prende gli articoli politici di IERI (ora italiana), tutti insieme, SENZA dividerli per storia:
+   le storie a volte spezzano in due la stessa vicenda, ed era da lì che venivano i temi ripetuti.
+   Lo stesso pezzo uscito su più testate (di solito un comunicato) diventa una voce sola.
+2. gpt-oss scrive UN TESTO UNICO: un titolo e dei paragrafi, ognuno con gli id degli articoli che racconta.
+3. qwen controlla ogni paragrafo sui SUOI articoli. Se trova errori, gpt-oss corregge quel paragrafo
+   e qwen ricontrolla; se l'errore resta, al posto del paragrafo vanno i titoli delle testate tra virgolette.
+4. Salva nella tabella "rassegne": il testo va in "apertura" (così si legge anche con l'app già installata),
+   gli articoli raccontati in "fonti". Alle 5:30 manda la notifica.
 
 Si può rilanciare a mano da GitHub (Actions → Rassegna delle 5:30 → Run workflow):
 - "data": rifà la rassegna di un giorno preciso (AAAA-MM-GG);
-- "forza": la riscrive anche se esiste già e rimanda la notifica.
+- "forza": la riscrive anche se esiste già e rimanda la notifica;
+- "prova": la scrive nella tabella "rassegne_prova", senza toccare l'app e senza notifica.
 """
 
 import json
 import os
+import re
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as ora_del_giorno
+from difflib import SequenceMatcher
 from zoneinfo import ZoneInfo
 
 import supabase_db as db
+from contesto import CONSIGLIO_COMUNALE, PRESIDENTE_CONSIGLIO, SINDACO, _cognome, _nome_flessibile
 from groq_ai import chiedi_con_riserva, chiedi_json
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
 from notifiche import invia_tema
 from prompt_rassegna import SISTEMA_CORREZIONE, SISTEMA_RASSEGNA
-from storie import verifica
+from prompt_storie import SISTEMA_VERIFICA
 
 ROMA = ZoneInfo("Europe/Rome")
-CARATTERI_FONTI = 9000       # testo degli articoli mandato all'AI (per stare nel limite di token di Groq)
-MAX_ARTICOLI_VICENDA = 4     # per vicenda bastano 4 articoli (testate diverse)
+CARATTERI_SCRITTURA = 8500   # testo degli articoli mandato a gpt-oss (limite di token al minuto di Groq)
+CARATTERI_RIPROVA = 5000     # se la prima scrittura non riesce, si riprova con testi più corti
+CARATTERI_CONTROLLO = 6000   # testo degli articoli mandato a qwen per controllare un paragrafo
+MAX_VOCI = 35                # oltre, le voci minori restano fuori (giornate eccezionali)
+SOMIGLIANZA_DOPPIONI = 0.5   # parole in comune oltre cui due articoli sono lo stesso pezzo
 ORA_NOTIFICA = (5, 30)
 PAROLE_AL_MINUTO = 170       # media tra lettura (~200) e ascolto (~150)
 
@@ -40,8 +51,16 @@ def data_estesa(g: date) -> str:
     return f"{GIORNI[g.weekday()]} {g.day} {MESI[g.month - 1]}"
 
 
+def _vero(nome: str) -> bool:
+    return os.environ.get(nome, "").strip().lower() in ("true", "1", "si", "sì")
+
+
 def forza() -> bool:
-    return os.environ.get("FORZA", "").strip().lower() in ("true", "1", "si", "sì")
+    return _vero("FORZA")
+
+
+def prova() -> bool:
+    return _vero("PROVA")
 
 
 def giorno_da_raccontare() -> date:
@@ -51,12 +70,20 @@ def giorno_da_raccontare() -> date:
     return datetime.now(ROMA).date() - timedelta(days=1)
 
 
+def elenco(nomi: list[str]) -> str:
+    """["A", "B", "C"] → "A, B e C"."""
+    nomi = list(nomi)
+    if len(nomi) <= 1:
+        return "".join(nomi)
+    return ", ".join(nomi[:-1]) + " e " + nomi[-1]
+
+
 # ---------- 1. articoli di ieri ----------
 
 def articoli_del_giorno(g: date) -> list[dict]:
     inizio = datetime.combine(g, ora_del_giorno.min, ROMA).astimezone(timezone.utc)
     fine = inizio + timedelta(days=1)
-    campi = "id,fonte,titolo,testo,url,storia_id,pubblicato_il,raccolto_il"
+    campi = "id,fonte,titolo,testo,url,pubblicato_il,raccolto_il"
     con_data = db.leggi("articoli", {
         "select": campi,
         "stato": "eq.politica_teramo",
@@ -75,134 +102,242 @@ def articoli_del_giorno(g: date) -> list[dict]:
     return con_data + senza_data
 
 
-def vicende_da(articoli: list[dict]) -> list[dict]:
-    """Raggruppa gli articoli per storia, dalla più rilevante."""
-    gruppi: dict[str, list[dict]] = {}
-    for a in articoli:
-        chiave = f"S{a['storia_id']}" if a.get("storia_id") else f"A{a['id']}"
-        gruppi.setdefault(chiave, []).append(a)
-
-    ids_storie = [int(k[1:]) for k in gruppi if k.startswith("S")]
-    rilevanza = {}
-    if ids_storie:
-        for s in db.leggi("storie", {"select": "id,rilevanza,etichetta",
-                                     "id": f"in.({','.join(map(str, ids_storie))})"}):
-            rilevanza[f"S{s['id']}"] = (s["rilevanza"], s.get("etichetta"))
-
-    vicende = []
-    for chiave, lista in gruppi.items():
-        # una testata per volta: prima un articolo per ogni testata, poi gli altri
-        visti, scelti = set(), []
-        for a in lista:
-            if a["fonte"] not in visti:
-                visti.add(a["fonte"])
-                scelti.append(a)
-        scelti += [a for a in lista if a not in scelti]
-        ril, etichetta = rilevanza.get(chiave, (4, None))
-        vicende.append({"id": chiave, "rilevanza": ril, "etichetta": etichetta,
-                        "articoli": lista, "per_ai": scelti[:MAX_ARTICOLI_VICENDA]})
-    vicende.sort(key=lambda v: (-v["rilevanza"], -len(v["articoli"])))
-    return vicende
+def _parole(a: dict) -> set[str]:
+    testo = f"{a['titolo']} {(a.get('testo') or '')[:600]}".lower()
+    return set(re.findall(r"[a-zà-ÿ0-9]{4,}", testo))
 
 
-def richiesta_ai(g: date, vicende: list[dict]) -> tuple[str, list[dict]]:
-    n = sum(len(v["per_ai"]) for v in vicende) or 1
-    caratteri = max(150, min(600, CARATTERI_FONTI // n))
-    fonti = []
-    blocchi = []
-    for v in vicende:
-        articoli = [{"fonte": a["fonte"], "titolo": a["titolo"],
-                     "testo": (a.get("testo") or "")[:caratteri]} for a in v["per_ai"]]
-        fonti += articoli
-        blocchi.append({"id": v["id"], "rilevanza": v["rilevanza"], "articoli": articoli})
-    testo = json.dumps({"giorno": f"{data_estesa(g)} {g.year}", "vicende": blocchi}, ensure_ascii=False)
-    return testo, fonti
+def _titolo_leggibile(articoli: list[dict]) -> str:
+    """Preferisce un titolo non scritto tutto in maiuscolo."""
+    normali = [a["titolo"] for a in articoli if not a["titolo"].isupper()]
+    if normali:
+        return normali[0]
+    t = articoli[0]["titolo"]
+    return t[:1] + t[1:].lower()
 
 
-# ---------- 2-3. scrittura, verifica, correzione ----------
+def voci_da(articoli: list[dict]) -> list[dict]:
+    """Unisce lo stesso pezzo uscito su più testate (stesso comunicato) in una voce sola."""
+    parole = [_parole(a) for a in articoli]
+    capo = list(range(len(articoli)))
 
-def da_controllare(r: dict) -> dict:
-    return {
-        "titolo": r.get("titolo"),
-        "apertura": r.get("apertura"),
-        "sezioni": [{"titolo": s.get("titolo"), "testo": s.get("testo")} for s in r.get("sezioni") or []],
-        "brevi": [b.get("testo") for b in r.get("brevi") or []],
-    }
+    def radice(i: int) -> int:
+        while capo[i] != i:
+            capo[i] = capo[capo[i]]
+            i = capo[i]
+        return i
+
+    for i in range(len(articoli)):
+        for j in range(i + 1, len(articoli)):
+            unione = parole[i] | parole[j]
+            if unione and len(parole[i] & parole[j]) / len(unione) >= SOMIGLIANZA_DOPPIONI:
+                capo[radice(j)] = radice(i)
+
+    gruppi: dict[int, list[dict]] = {}
+    for i, a in enumerate(articoli):
+        gruppi.setdefault(radice(i), []).append(a)
+
+    voci = []
+    for membri in gruppi.values():
+        principale = max(membri, key=lambda a: len(a.get("testo") or ""))
+        voci.append({
+            "id": principale["id"],
+            "testate": sorted({a["fonte"] for a in membri}),
+            "testo_di": principale["fonte"],
+            "titolo": _titolo_leggibile(membri),
+            "testo": principale.get("testo") or "",
+            "articoli": membri,
+            "quando": min((a.get("pubblicato_il") or a.get("raccolto_il") or "") for a in membri),
+        })
+    voci.sort(key=lambda v: v["quando"])
+    if len(voci) > MAX_VOCI:
+        # giornata eccezionale: restano fuori i pezzi ripresi da meno testate
+        tenute = sorted(voci, key=lambda v: -len(v["testate"]))[:MAX_VOCI]
+        voci = [v for v in voci if v in tenute]
+    return voci
 
 
-def scrivi_rassegna(g: date, vicende: list[dict]) -> tuple[dict, bool]:
-    richiesta, fonti = richiesta_ai(g, vicende)
+def per_ai(voci: list[dict], caratteri_totali: int, minimo: int, massimo: int) -> list[dict]:
+    caratteri = max(minimo, min(massimo, caratteri_totali // max(1, len(voci))))
+    return [{"id": v["id"], "testate": v["testate"], "titolo": v["titolo"],
+             "testo_di": v["testo_di"], "testo": v["testo"][:caratteri]} for v in voci]
+
+
+# ---------- 2. scrittura ----------
+
+def scrivi_bozza(g: date, voci: list[dict], caratteri: int) -> tuple[str, list[dict]]:
+    richiesta = json.dumps({
+        "giorno": f"{data_estesa(g)} {g.year}",
+        "articoli": per_ai(voci, caratteri, 250, 1500),
+    }, ensure_ascii=False)
     bozza, modello = chiedi_con_riserva(SISTEMA_RASSEGNA, richiesta,
                                         principale=MODELLO_PRINCIPALE, riserva=MODELLO_CONTROLLO,
                                         max_tokens=3000)
-    print(f"  bozza scritta con {modello}: {bozza.get('titolo')}")
+    print(f"  bozza scritta con {modello}")
 
-    ok, problemi = verifica(fonti, da_controllare(bozza))
+    ids = {v["id"] for v in voci}
+    paragrafi = []
+    for p in bozza.get("paragrafi") or []:
+        if not isinstance(p, dict) or not str(p.get("testo") or "").strip():
+            continue
+        citati = []
+        for x in p.get("articoli") or []:
+            try:
+                i = int(x)
+            except (TypeError, ValueError):
+                continue
+            if i in ids and i not in citati:
+                citati.append(i)
+        paragrafi.append({"testo": str(p["testo"]).strip(), "articoli": citati})
+    if not paragrafi:
+        raise ValueError("la bozza non contiene paragrafi")
+    return str(bozza.get("titolo") or "").strip(), paragrafi
+
+
+# ---------- 3. controllo e correzione ----------
+
+def controlla(fonti: list[dict], testo: dict) -> tuple[bool | None, list]:
+    """qwen controlla il testo sugli articoli. ok = None se il controllo non si è potuto fare."""
+    richiesta = json.dumps({"articoli_fonte": fonti, "testo_da_controllare": testo}, ensure_ascii=False)
+    for modello in (MODELLO_CONTROLLO, MODELLO_PRINCIPALE):
+        try:
+            r = chiedi_json(modello, SISTEMA_VERIFICA, richiesta, max_tokens=1000)
+        except Exception as ex:
+            # risposta tagliata mentre stava segnalando un problema: vale come bocciatura
+            if re.search(r'"ok"\s*:\s*false', str(ex)):
+                return False, [f"controllo interrotto mentre segnalava un problema: {str(ex)[:200]}"]
+            print(f"    controllo con {modello} non disponibile ({str(ex)[:120]})")
+            continue
+        ok = r.get("ok")
+        ok = ok is True or str(ok).lower() == "true"
+        return ok, [str(x) for x in (r.get("problemi") or [])]
+    return None, ["controllo non eseguito"]
+
+
+def paragrafo_di_riserva(voci_par: list[dict]) -> str:
+    pezzi = [f"«{v['titolo'].rstrip('.')}», {'scrivono' if len(v['testate']) > 1 else 'scrive'} "
+             f"{elenco(v['testate'])}." for v in voci_par]
+    return "Dai titoli delle testate: " + " ".join(pezzi)
+
+
+def controlla_paragrafo(i: int, par: dict, titolo: str | None, voci: list[dict]) -> dict:
+    """Restituisce il paragrafo definitivo con l'esito del controllo."""
+    per_id = {v["id"]: v for v in voci}
+    voci_par = [per_id[x] for x in par["articoli"]] or voci   # senza id: controllo su tutti gli articoli
+    fonti = per_ai(voci_par, CARATTERI_CONTROLLO, 300, 1500)
+    testo = {"titolo": titolo, "testo": par["testo"]} if titolo is not None else {"testo": par["testo"]}
+
+    ok, problemi = controlla(fonti, testo)
     if ok:
-        print("  ✔ verifica superata")
-        return bozza, False
+        print(f"  ✔ paragrafo {i + 1}")
+        return {**par, "titolo": titolo, "esito": "ok", "problemi": []}
+    if ok is None:
+        print(f"  ? paragrafo {i + 1}: controllo non eseguito, resta da verificare")
+        return {**par, "titolo": titolo, "esito": "non controllato", "problemi": problemi}
 
-    print(f"  ⚠ la verifica segnala: {problemi}")
-    if problemi == ["verifica non eseguita"]:
-        return bozza, True
+    print(f"  ⚠ paragrafo {i + 1}: {problemi}")
     try:
-        corretta = chiedi_json(MODELLO_PRINCIPALE, SISTEMA_CORREZIONE, json.dumps({
-            "articoli_fonte": fonti, "rassegna": bozza, "problemi": problemi,
-        }, ensure_ascii=False), max_tokens=3000)
+        corretto = chiedi_json(MODELLO_PRINCIPALE, SISTEMA_CORREZIONE, json.dumps({
+            "articoli_fonte": fonti, "testo_da_correggere": testo, "problemi": problemi,
+        }, ensure_ascii=False), max_tokens=1500)
+        nuovo = {"testo": str(corretto.get("testo") or "").strip() or par["testo"]}
+        if titolo is not None:
+            nuovo["titolo"] = str(corretto.get("titolo") or "").strip() or titolo
+        ok2, problemi2 = controlla(fonti, nuovo)
     except Exception as ex:
-        print(f"  correzione non riuscita ({ex}): pubblico la bozza come da verificare")
-        return bozza, True
-    if not corretta.get("sezioni") and bozza.get("sezioni"):
-        corretta = {**bozza, **{k: v for k, v in corretta.items() if v}}
+        print(f"    correzione non riuscita: {str(ex)[:150]}")
+        ok2, problemi2, nuovo = False, problemi, testo
 
-    ok, problemi = verifica(fonti, da_controllare(corretta))
-    if ok:
-        print("  ✔ verifica superata dopo la correzione")
-        return corretta, False
-    print(f"  ⚠ restano problemi, pubblico come da verificare: {problemi}")
-    return corretta, True
-
-
-def collega(r: dict, vicende: list[dict]) -> tuple[list, list]:
-    """Aggiunge a ogni sezione e breve le testate e i link degli articoli della sua vicenda."""
-    per_id = {v["id"]: v for v in vicende}
-
-    def fonti_e_link(id_vicenda) -> tuple[list, list]:
-        v = per_id.get(str(id_vicenda or "").strip())
-        if not v:
-            return [], []
-        return (sorted({a["fonte"] for a in v["articoli"]}),
-                [{"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]} for a in v["articoli"]])
-
-    sezioni, brevi, usate = [], [], set()
-    for s in r.get("sezioni") or []:
-        if not isinstance(s, dict) or not s.get("testo"):
-            continue
-        f, l = fonti_e_link(s.get("storia"))
-        usate.add(str(s.get("storia")))
-        sezioni.append({"titolo": (s.get("titolo") or "").strip(),
-                        "etichetta": (s.get("etichetta") or "").strip() or None,
-                        "testo": s["testo"].strip(), "fonti": f, "link": l})
-    for b in r.get("brevi") or []:
-        if not isinstance(b, dict) or not b.get("testo"):
-            continue
-        f, l = fonti_e_link(b.get("storia"))
-        usate.add(str(b.get("storia")))
-        brevi.append({"testo": b["testo"].strip(), "fonti": f, "link": l})
-
-    mancanti = [v["id"] for v in vicende if v["id"] not in usate]
-    if mancanti:
-        print(f"  (vicende non citate dall'AI: {', '.join(mancanti)})")
-    return sezioni, brevi
+    if ok2:
+        print(f"  ✔ paragrafo {i + 1} corretto")
+        return {**par, "testo": nuovo["testo"], "titolo": nuovo.get("titolo"),
+                "esito": "corretto", "problemi": problemi}
+    # meglio poco che sbagliato: al posto del paragrafo, i titoli delle testate
+    print(f"  ✘ paragrafo {i + 1}: resta sbagliato, uso i titoli delle testate ({problemi2})")
+    return {**par, "testo": paragrafo_di_riserva([per_id[x] for x in par["articoli"]] or voci),
+            "titolo": None, "esito": "sostituito", "problemi": problemi + problemi2}
 
 
-def testo_intero(g: date, titolo: str, apertura: str, sezioni: list, brevi: list) -> str:
-    parti = [f"Rassegna stampa politica di Teramo, {data_estesa(g)}.", titolo + ".", apertura]
-    for s in sezioni:
-        parti.append(f"{s['titolo']}.\n{s['testo']}")
-    if brevi:
-        parti.append("In breve.\n" + "\n".join(b["testo"] for b in brevi))
-    return "\n\n".join(p.strip() for p in parti if p and p.strip())
+# ---------- nomi storpiati ----------
+
+_PERSONE_NOTE = sorted(set(CONSIGLIO_COMUNALE + [SINDACO, PRESIDENTE_CONSIGLIO]))
+_SCHEMI_NOMI = [
+    (completo.split()[0],
+     re.compile(r"\b([A-ZÀ-Ý][\wÀ-ÿ]+)(\s+)(" + _nome_flessibile(_cognome(completo)) + r")\b"))
+    for completo in _PERSONE_NOTE
+]
+
+
+def correggi_nomi(testo: str) -> str:
+    """Corregge i nomi propri storpiati dei consiglieri (es. "Gianguì D'Alberto" → "Gianguido D'Alberto").
+    Solo nomi troncati o storpiati: "Marco Cozzi" o "Lucia Corona" restano come sono."""
+    for nome, schema in _SCHEMI_NOMI:
+        def sostituisci(m: re.Match) -> str:
+            parola = m.group(1)
+            a, b = parola.lower(), nome.lower()
+            if parola == nome or len(a) > len(b):
+                return m.group(0)
+            if len(os.path.commonprefix([a, b])) < min(5, len(b) - 1):
+                return m.group(0)
+            if SequenceMatcher(None, a, b).ratio() < 0.6:
+                return m.group(0)
+            return nome + m.group(2) + m.group(3)
+        testo = schema.sub(sostituisci, testo)
+    return testo
+
+
+# ---------- tutto insieme ----------
+
+def scrivi_rassegna(g: date, voci: list[dict]) -> dict:
+    per_id = {v["id"]: v for v in voci}
+    try:
+        try:
+            titolo, bozza = scrivi_bozza(g, voci, CARATTERI_SCRITTURA)
+        except Exception as ex:
+            print(f"  prima scrittura non riuscita ({str(ex)[:150]}): riprovo con testi più corti")
+            titolo, bozza = scrivi_bozza(g, voci, CARATTERI_RIPROVA)
+    except Exception as ex:
+        print(f"::warning::Rassegna non scritta dall'AI ({str(ex)[:200]}): pubblico i titoli delle testate")
+        return {"titolo": f"Rassegna di {data_estesa(g)}",
+                "paragrafi": [paragrafo_di_riserva(voci)],
+                "fonti": fonti_di([v["id"] for v in voci], per_id),
+                "da_verificare": True,
+                "controlli": [{"esito": "non scritta", "problemi": [str(ex)[:300]]}]}
+
+    citati = {x for p in bozza for x in p["articoli"]}
+    fuori = [v for v in voci if v["id"] not in citati]
+    if fuori:
+        print(f"  (articoli non citati dall'AI: {', '.join(v['titolo'][:60] for v in fuori)})")
+
+    definitivi = []
+    for i, par in enumerate(bozza):
+        definitivi.append(controlla_paragrafo(i, par, titolo if i == 0 else None, voci))
+
+    titolo_finale = definitivi[0].get("titolo") or f"La politica di Teramo, {data_estesa(g)}"
+    ordine = [x for p in definitivi for x in p["articoli"]]
+    return {
+        "titolo": correggi_nomi(titolo_finale)[:300],
+        "paragrafi": [correggi_nomi(p["testo"]) for p in definitivi],
+        "fonti": fonti_di(ordine, per_id),
+        "da_verificare": any(p["esito"] == "non controllato" for p in definitivi),
+        "controlli": [{"paragrafo": i + 1, "esito": p["esito"], "problemi": p["problemi"]}
+                      for i, p in enumerate(definitivi)],
+    }
+
+
+def fonti_di(ids: list[int], per_id: dict) -> list[dict]:
+    """Gli articoli raccontati, nell'ordine del testo, senza doppioni."""
+    fonti, visti = [], set()
+    for i in ids:
+        for a in per_id[i]["articoli"]:
+            if a["url"] not in visti:
+                visti.add(a["url"])
+                fonti.append({"fonte": a["fonte"], "url": a["url"], "titolo": a["titolo"]})
+    return fonti
+
+
+def testo_intero(g: date, titolo: str, corpo: str) -> str:
+    return f"Rassegna stampa politica di Teramo, {data_estesa(g)}.\n\n{titolo}.\n\n{corpo}"
 
 
 # ---------- 4. salvataggio e notifica ----------
@@ -218,9 +353,11 @@ def attendi_le_cinque_e_mezza() -> None:
 
 def main() -> int:
     g = giorno_da_raccontare()
-    print(f"Rassegna di {data_estesa(g)} {g.year}")
+    in_prova = prova()
+    print(f"Rassegna di {data_estesa(g)} {g.year}" + ("  · MODALITÀ PROVA" if in_prova else ""))
 
-    esistente = db.leggi("rassegne", {"select": "id,titolo,minuti,notificata", "data": f"eq.{g.isoformat()}"})
+    esistente = [] if in_prova else db.leggi(
+        "rassegne", {"select": "id,titolo,minuti,notificata", "data": f"eq.{g.isoformat()}"})
     if esistente and esistente[0]["notificata"] and not forza():
         print("  già pubblicata e notificata: niente da fare")
         return 0
@@ -230,33 +367,42 @@ def main() -> int:
         print("  già scritta ma non ancora notificata")
     else:
         articoli = articoli_del_giorno(g)
-        vicende = vicende_da(articoli)
-        print(f"  {len(articoli)} articoli politici in {len(vicende)} vicende")
+        voci = voci_da(articoli)
+        print(f"  {len(articoli)} articoli politici, {len(voci)} pezzi diversi")
 
-        if not vicende:
-            titolo = "Nessuna notizia politica"
-            apertura = "Ieri le testate locali non hanno pubblicato notizie sulla politica della città."
-            sezioni, brevi, da_verificare = [], [], False
+        if not voci:
+            r = {"titolo": "Nessuna notizia politica",
+                 "paragrafi": ["Le testate locali non hanno pubblicato notizie sulla politica della città."],
+                 "fonti": [], "da_verificare": False, "controlli": []}
         else:
-            r, da_verificare = scrivi_rassegna(g, vicende)
-            titolo = (r.get("titolo") or f"Rassegna di {data_estesa(g)}").strip()
-            apertura = (r.get("apertura") or "").strip()
-            sezioni, brevi = collega(r, vicende)
+            r = scrivi_rassegna(g, voci)
 
-        testo = testo_intero(g, titolo, apertura, sezioni, brevi)
+        corpo = "\n\n".join(r["paragrafi"])
+        testo = testo_intero(g, r["titolo"], corpo)
         minuti = max(1, round(len(testo.split()) / PAROLE_AL_MINUTO))
         dati = {
-            "data": g.isoformat(), "titolo": titolo[:300], "apertura": apertura,
-            "sezioni": sezioni, "brevi": brevi, "testo": testo, "minuti": minuti,
-            "n_articoli": len(articoli), "da_verificare": da_verificare, "notificata": False,
+            "data": g.isoformat(), "titolo": r["titolo"],
+            "apertura": corpo,            # il testo unico (l'app già installata lo mostra sotto il titolo)
+            "sezioni": [], "brevi": [],   # la rassegna non è più divisa per temi
+            "fonti": r["fonti"], "testo": testo, "minuti": minuti,
+            "n_articoli": len(articoli), "da_verificare": r["da_verificare"], "notificata": False,
         }
+        print(f"\n«{r['titolo']}»\n\n{corpo}\n")
+        print(f"  {len(testo.split())} parole, {minuti} min, {len(r['fonti'])} articoli citati"
+              + ("  (da verificare)" if r["da_verificare"] else ""))
+
+        if in_prova:
+            db.crea("rassegne_prova", {"data": g.isoformat(),
+                                       "contenuto": {**dati, "controlli": r["controlli"]}})
+            print("  💾 salvata in rassegne_prova: nessuna notifica")
+            return 0
+
         if esistente:
             db.aggiorna("rassegne", {"id": f"eq.{esistente[0]['id']}"}, dati)
             riga = {**esistente[0], **dati}
         else:
             riga = db.crea("rassegne", dati)[0]
-        print(f"  💾 salvata: «{titolo}» · {len(sezioni)} sezioni, {len(brevi)} brevi, "
-              f"{len(testo.split())} parole, {minuti} min" + ("  (da verificare)" if da_verificare else ""))
+        print("  💾 salvata")
 
     attendi_le_cinque_e_mezza()
     inviata = invia_tema(
