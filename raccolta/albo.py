@@ -6,6 +6,9 @@
    e segna le entrate del Comune, che non sono spese.
 3. Per le spese da 5.000 euro in su gpt-oss scrive una riga in italiano semplice.
    L'importo resta quello letto nell'atto: l'AI non lo scrive e non lo tocca.
+   Fase e tema li mette il database con le sue regole (trigger albo_regole); ogni notte
+   un'attività pianificata di Claude rivede fase, tema, doppioni e contratti di più anni
+   (funzioni albo_da_rivedere e albo_rivedi): gli atti rivisti non li cambia più nessuno.
 4. Per ogni atto legge l'elenco degli allegati (i PDF della determina, della delibera...) dall'API
    dell'albo e salva i link per scaricarli. I link restano validi anche dopo la pubblicazione.
 Se il sito dell'albo non risponde, il giro finisce con un avviso e riprova all'ora dopo.
@@ -43,7 +46,10 @@ DESCRIZIONI_PER_CHIAMATA = 15
 MAX_DESCRIZIONI = 45          # atti recenti per giro (gpt-oss); gli altri al giro dopo
 MAX_STORICO = 15              # atti vecchi (dello storico) per giro, con qwen: pochi alla volta per non consumare i token
 GIORNI_RECENTI = 20
+# le fasi che entrano nei totali (separate, mai sommate tra loro): sono anche le sole che Groq può scrivere
 FASI = {"impegno", "pagamento", "gara"}
+# fasi messe dalle regole del database o dalla revisione di Claude: l'atto resta nell'elenco ma non si conta
+FASI_NON_CONTATE = {"concessione", "delibera", "rettifica"}
 
 # una cifra in euro: "€ 30.834,00", "€.14.125,50", "EURO 2659,94", "219,74 EURO"
 _NUMERO = r"(\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:,\d{1,2})?)"
@@ -54,7 +60,9 @@ RE_IMPORTO = [
 RE_ENTRATA = re.compile(r"accertament\w*\s+(?:di\s+|d['’]\s*)?entrat|introit|riscossion|incass", re.I)
 RE_CIFRE_EURO = re.compile(r"€|\beuro\b|\d{1,3}\.\d{3}", re.I)
 
-# prima classificazione con le regole: l'AI la corregge quando scrive la descrizione
+# Prima classificazione con le regole. Le regole vere stanno nel database (albo_fase_regole e
+# albo_tema_regole, applicate da un trigger a ogni atto nuovo): queste servono solo per i messaggi del log.
+# Groq poi corregge impegno/pagamento/gara; di notte Claude rivede fase, tema, doppioni e contratti di più anni.
 RE_PAGAMENTO = re.compile(r"liquidaz|\bs\.?\s?a\.?\s?l\.?\b|stato di avanzamento|a saldo|\bfattur|pagament|rimbors", re.I)
 RE_AGGIUDICA = re.compile(r"aggiudicaz|affidamento diretto", re.I)
 RE_GARA = re.compile(r"procedura aperta|procedura negoziata|a contrarre|indizione|base d.asta|base di gara", re.I)
@@ -92,20 +100,6 @@ def area_breve(provenienza: str | None) -> str:
         if parola in p:
             return nome
     return "Altri uffici"
-
-
-_FORME = re.compile(r"\b(s\.?\s?r\.?\s?l\.?s?|s\.?\s?p\.?\s?a\.?|s\.?\s?n\.?\s?c\.?|s\.?\s?a\.?\s?s\.?|a\.?\s?r\.?\s?l\.?|"
-                    r"soc(?:ietà|ieta)?\.?|coop(?:erativa)?\.?|sociale|onlus|aps|ets|odv|ditta|impresa|associazione|ass\.)(?=\s|$|[.,;])", re.I)
-
-
-def chiave_beneficiario(nome: str | None) -> str | None:
-    """Nome normalizzato per raggruppare lo stesso beneficiario scritto in modi diversi."""
-    if not nome:
-        return None
-    t = _FORME.sub(" ", nome.lower())
-    t = re.sub(r"[^0-9a-zàèéìòù ]", " ", t)
-    t = " ".join(t.split())
-    return t or None
 
 
 def importo(oggetto: str) -> float | None:
@@ -180,23 +174,25 @@ def _classifica(da_fare: list[dict], principale: str, riserva: str | None) -> in
         except Exception as ex:
             print(f"::warning::Descrizioni dell'albo non disponibili, riprovo al prossimo giro: {str(ex)[:200]}")
             break
-        validi = {a["numero"] for a in gruppo}
+        validi = {a["numero"]: a for a in gruppo}
         for d in risposta.get("descrizioni") or []:
             numero = str(d.get("numero") or "")
             if numero not in validi:
                 continue
+            atto = validi[numero]
+            # rivisto da Claude, o concessione/delibera/rettifica: Groq scrive solo la descrizione
+            libero = not atto.get("rivista_il") and atto.get("fase") not in FASI_NON_CONTATE
             dati: dict = {"classificata": True}
             testo = str(d.get("testo") or "").strip()
             # l'AI non deve scrivere cifre in euro: l'importo vero lo mostra l'app
             if testo and len(testo) <= 220 and not RE_CIFRE_EURO.search(testo):
                 dati["descrizione"] = testo[:1].upper() + testo[1:]
             fase = str(d.get("fase") or "").strip().lower()
-            if fase in FASI:
+            if libero and fase in FASI:
                 dati["fase"] = fase
             beneficiario = d.get("beneficiario")
-            if isinstance(beneficiario, str) and 2 < len(beneficiario.strip()) <= 120 and fase != "gara":
-                dati["beneficiario"] = beneficiario.strip()
-                dati["beneficiario_chiave"] = chiave_beneficiario(beneficiario)
+            if libero and isinstance(beneficiario, str) and 2 < len(beneficiario.strip()) <= 120 and fase != "gara":
+                dati["beneficiario"] = beneficiario.strip()   # la chiave per raggruppare la calcola il database
             db.aggiorna("albo_atti", {"numero": f"eq.{numero}"}, dati)
             scritte += 1
     return scritte
@@ -206,7 +202,7 @@ def descrivi() -> int:
     """Spese da 5.000 euro in su non ancora classificate: prima le recenti (gpt-oss),
     poi poche alla volta quelle dello storico (qwen, per non consumare i token di gpt-oss)."""
     recenti = (datetime.now().date() - timedelta(days=GIORNI_RECENTI)).isoformat()
-    base = {"select": "numero,tipologia,oggetto", "classificata": "is.false",
+    base = {"select": "numero,tipologia,oggetto,fase,rivista_il", "classificata": "is.false",
             "importo": f"gte.{SOGLIA}", "entrata": "is.false"}
     nuove = db.leggi("albo_atti", {**base, "pubblicato_dal": f"gte.{recenti}",
                                    "order": "pubblicato_dal.desc", "limit": str(MAX_DESCRIZIONI)})

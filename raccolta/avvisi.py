@@ -232,7 +232,7 @@ def avvisa_spese() -> None:
         return
     limite = _iso(adesso_roma() - timedelta(days=GIORNI_SPESE))
     atti = db.leggi("albo_atti", {
-        "select": "numero,importo,entrata,descrizione,oggetto,pubblicato_dal,raccolto_il",
+        "select": "numero,importo,entrata,descrizione,oggetto,pubblicato_dal,raccolto_il,fase,doppione_di",
         "avvisata_il": "is.null",
         "limit": "300",
     })
@@ -245,7 +245,9 @@ def avvisa_spese() -> None:
         except (TypeError, ValueError):
             cifra = 0
         recente = (a.get("raccolto_il") or "") >= limite
-        if cifra >= SOGLIE_SPESE[0] and not a.get("entrata") and recente:
+        # concessioni, delibere, rettifiche e doppioni non sono spese nuove: niente notifica
+        contata = (a.get("fase") or "impegno") in ("impegno", "pagamento", "gara") and not a.get("doppione_di")
+        if cifra >= SOGLIE_SPESE[0] and not a.get("entrata") and recente and contata:
             spese.append({**a, "importo": cifra})
 
     for soglia in SOGLIE_SPESE:
