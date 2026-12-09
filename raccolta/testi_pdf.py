@@ -51,7 +51,10 @@ def testo_del_pdf(contenuto: bytes) -> str:
             pagine.append(pagina.extract_text() or "")
         except Exception:
             pagine.append("")
-    return re.sub(r"\s+", " ", " ".join(pagine)).strip()
+    testo = " ".join(pagine)
+    # alcuni PDF contengono caratteri di controllo (anche \x00) che il database non accetta
+    testo = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f�]", " ", testo)
+    return re.sub(r"\s+", " ", testo).strip()
 
 
 def estratto(testo: str) -> str:
@@ -126,7 +129,12 @@ def leggi(massimo: int = MAX_PER_GIRO, secondi: int = MAX_SECONDI) -> int:
         except Exception as ex:
             print(f"  {a['numero']}: PDF illeggibile ({str(ex)[:80]})")
             testo = ""
-        db.aggiorna("albo_atti", {"numero": f"eq.{a['numero']}"}, {"testo_pdf": testo, "pdf_letto_il": adesso})
+        try:
+            db.aggiorna("albo_atti", {"numero": f"eq.{a['numero']}"}, {"testo_pdf": testo, "pdf_letto_il": adesso})
+        except RuntimeError as ex:
+            # testo che il database rifiuta: lo segno come PDF senza testo, così non si riprova all'infinito
+            print(f"  {a['numero']}: testo non salvato ({str(ex)[:100]})")
+            db.aggiorna("albo_atti", {"numero": f"eq.{a['numero']}"}, {"testo_pdf": "", "pdf_letto_il": adesso})
         letti += 1
         time.sleep(0.25)   # cortesia verso il sito
     return letti
