@@ -26,6 +26,7 @@ from bs4 import BeautifulSoup
 
 import avvisi
 import supabase_db as db
+import testi_pdf
 from groq_ai import chiedi_con_riserva, chiedi_json
 from modelli import MODELLO_CONTROLLO, MODELLO_PRINCIPALE
 from prompt_albo import SISTEMA_ALBO
@@ -299,6 +300,12 @@ def main() -> int:
     letti = leggi_allegati()
     if letti:
         print(f"  allegati letti per {letti} atti")
+    try:
+        testi = testi_pdf.leggi()
+        if testi:
+            print(f"  testo del PDF estratto per {testi} determine senza cifra nell'oggetto")
+    except Exception as ex:
+        print(f"::warning::Testi dei PDF non estratti: {str(ex)[:200]}")
     try:
         avvisi.avvisa_spese()
     except Exception as ex:
